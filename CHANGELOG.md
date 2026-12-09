@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Documented the supported NVIDIA GPU matrix (CUDA-12 JAX wheels: compute
+  capability >= 5.2, Linux driver >= 525, >= 8 GiB VRAM recommended) in
+  `docs/GPU.md` and both READMEs.
+- `avgconf doctor` now reports the driver version against the CUDA-12 JAX floor
+  (`gpu.driver`) and a VRAM advisory (`gpu.memory`).
+
 ## [0.1.0] - 2026-12-09
 
 Initial standalone extraction of the AvgFlow conformer-search workflow from

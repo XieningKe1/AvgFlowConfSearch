@@ -169,9 +169,14 @@ Install from a source checkout (or `-e .`) when you need Stage A.
 | RDKit | SMILES/XYZ, stereo, RMSD | BSD-3-Clause |
 
 Weights, binaries and datasets are **not** included. The AvgFlow checkpoint is
-about 0.89 GiB; do not commit it (`.gitignore` excludes `*.pkl`). Follow
-[docs/GPU.md](docs/GPU.md) for the reference GPU stack, driver/JAX versions and
-a new-machine checklist, and `THIRD_PARTY.md` for the full licence table.
+about 0.89 GiB; do not commit it (`.gitignore` excludes `*.pkl`).
+
+Stage A needs an NVIDIA GPU supported by the pinned CUDA-12 JAX build:
+**compute capability ≥ 5.2** (Maxwell or newer) and **driver ≥ 525** on Linux;
+**≥ 8 GiB VRAM** is recommended for the default batch at typical drug-like
+sizes. Blackwell and other very new architectures are untested with jax 0.5.0.
+Follow [docs/GPU.md](docs/GPU.md) for the full matrix, driver/JAX versions and a
+new-machine checklist, and `THIRD_PARTY.md` for the full licence table.
 
 ---
 

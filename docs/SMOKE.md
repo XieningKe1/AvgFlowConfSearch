@@ -24,8 +24,10 @@
 
 ```text
 [OK  ] avgflow.checkpoint   .../avgflow_64m.pkl (0.89 GiB)
-[OK  ] gpu.nvidia-smi       NVIDIA GeForce GTX 1070 Ti, 8192 MiB
-[OK  ] gpu.jax              0.5.0 backend=gpu
+[OK  ] gpu.nvidia-smi       NVIDIA GeForce GTX 1070 Ti, 580.178.04, 8192 MiB
+[OK  ] gpu.driver           580.178.04 (CUDA-12 JAX needs >= 525)
+[OK  ] gpu.memory           8192 MiB per GPU
+[OK  ] gpu.jax              0.5.0 backend=gpu devices=cuda:0
 [OK  ] xtb                  xTB 6.7.1
 [OK  ] orca                 /opt/orca-6.1.1/orca
 [OK  ] rdkit                2026.03.6

@@ -37,6 +37,25 @@ GPU + AvgFlow 64M checkpoint
 jax 版本以 AvgFlow 官方 `env.yml` 为准；升/降 jax 时**主环境不需要跟着动**，只要
 `avgflow.python` 指向的 venv 里 `jax.default_backend() == "gpu"` 即可。
 
+### 2.1 支持的 GPU 范围
+
+本项目 pin 的 AvgFlow 环境使用 **CUDA 12 版 JAX**（`jax==0.5.0` +
+`jax-cuda12-plugin==0.5.0`）。按 JAX 官方支持矩阵，CUDA 12 wheels 支持
+**SM 5.2（Maxwell）及更新**的 NVIDIA GPU：
+
+| 项 | 支持范围 | 说明 |
+|---|---|---|
+| 厂商 | **NVIDIA** | AvgFlow 参考栈是 CUDA；AMD ROCm / Apple MPS / Intel oneAPI 不属于本项目支持路径 |
+| 计算能力（SM） | **5.2 及以上**（CUDA 12 JAX） | Maxwell 5.x、Pascal 6.x、Volta 7.0、Turing 7.5、Ampere 8.x、Ada 8.9、Hopper 9.0；本机 Pascal 6.1 实测通过 |
+| 驱动（Linux） | **≥ 525** | 本机 580.178.04；CUDA 13 版 JAX 才要求 ≥ 580，本项目不用 |
+| 显存 | **≥ 8 GiB 推荐**（batch 64、≤68 原子实测） | 更小显存可降 `avgflow.batch_size`；OOM 自动 64→32→16 |
+| 系统 | **Linux x86_64** | 主环境与 launcher 均按 Linux 验证；WSL2 / aarch64 未验证 |
+| 未验证 | **Blackwell（SM 10.x / 12.x）等新架构** | jax 0.5.0 时代的 wheels 未包含这些 cubin；以 `jax.devices()` + 一次 smoke 为准 |
+
+注意：GPU 只影响 Stage A 的**速度**，不影响构象的化学正确性；Stage B 可以在无 GPU
+的机器上完成。GPU 型号/驱动/显存会写入 `generation_manifest.json` 的 `gpu` 字段，
+便于复现时判断数据来自哪类硬件。
+
 ## 3. 新机器接入步骤
 
 ```bash
@@ -72,6 +91,8 @@ avgconf --config configs/local.yaml --config configs/smoke.yaml \
 
 ```text
 [OK] gpu.nvidia-smi   NVIDIA GeForce GTX 1070 Ti, 580.178.04, 8192 MiB
+[OK] gpu.driver       580.178.04 (CUDA-12 JAX needs >= 525)
+[OK] gpu.memory       8192 MiB per GPU
 [OK] gpu.jax          0.5.0 backend=gpu devices=cuda:0
 ```
 

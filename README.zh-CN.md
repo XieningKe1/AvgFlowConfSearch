@@ -149,8 +149,12 @@ Stage A 时请从源码 checkout（或 `-e .`）安装。
 | RDKit | SMILES/XYZ、立体化学、RMSD | BSD-3-Clause |
 
 权重、二进制与数据集都**不在仓库里**。AvgFlow checkpoint 约 0.89 GiB，**不要提交**
-（`.gitignore` 已排除 `*.pkl`）。GPU 栈、驱动/JAX 版本与接入清单见
-[docs/GPU.md](docs/GPU.md)；完整许可表见 `THIRD_PARTY.md`。
+（`.gitignore` 已排除 `*.pkl`）。
+
+Stage A 需要 pinned CUDA-12 JAX 构建支持的 NVIDIA GPU：**计算能力 ≥ 5.2**
+（Maxwell 及更新）、Linux 驱动 **≥ 525**；默认 batch 在典型药物分子尺寸下建议
+**≥ 8 GiB 显存**。Blackwell 等很新的架构未在 jax 0.5.0 下验证。完整的支持矩阵、
+驱动/JAX 版本与接入清单见 [docs/GPU.md](docs/GPU.md)；完整许可表见 `THIRD_PARTY.md`。
 
 ---
 

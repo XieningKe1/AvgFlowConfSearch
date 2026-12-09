@@ -181,6 +181,48 @@ def _check_gpu(*, required: bool = True) -> list[Check]:
             required=required,
         )
     )
+    if not (ok and lines):
+        return checks
+
+    # The pinned AvgFlow stack is a CUDA-12 JAX build: driver >= 525 is the
+    # documented floor (docs/GPU.md); memory is advisory because batch_size is
+    # configurable and OOM falls back automatically.
+    drivers: list[str] = []
+    memories_mib: list[int] = []
+    for line in lines[:8]:
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) >= 3:
+            drivers.append(parts[1])
+            match = re.search(r"(\d+)\s*MiB", parts[2])
+            if match:
+                memories_mib.append(int(match.group(1)))
+    if drivers:
+        majors = []
+        for driver in drivers:
+            try:
+                majors.append(int(driver.split(".")[0]))
+            except ValueError:
+                continue
+        modern = all(major >= 525 for major in majors) if majors else True
+        checks.append(
+            Check(
+                "gpu.driver",
+                "ok" if modern else ("fail" if required else "warn"),
+                f"{', '.join(drivers)} (CUDA-12 JAX needs >= 525)",
+                required=required,
+            )
+        )
+    if memories_mib:
+        smallest = min(memories_mib)
+        checks.append(
+            Check(
+                "gpu.memory",
+                "ok" if smallest >= 7000 else "warn",
+                f"{smallest} MiB per GPU"
+                + ("" if smallest >= 7000 else "; reduce avgflow.batch_size"),
+                required=False,
+            )
+        )
     return checks
 
 
