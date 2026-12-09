@@ -67,10 +67,14 @@ def collect_rows(out_root: Path) -> list[dict[str, Any]]:
                 "generation_status": str(generation.get("status") or "missing"),
                 "n_frames": int(generation.get("n_frames") or 0),
                 "n_accepted": int(generation.get("n_accepted") or 0),
-                "yield_tier": str(
-                    generation.get("yield_tier")
-                    or entries.get(molecule_id, {}).get("yield_tier")
-                    or "-"
+                "yield_tier": (
+                    "-"
+                    if generation.get("status") == "skipped"
+                    else str(
+                        generation.get("yield_tier")
+                        or entries.get(molecule_id, {}).get("yield_tier")
+                        or "-"
+                    )
                 ),
                 "search_status": str(
                     search.get("status")

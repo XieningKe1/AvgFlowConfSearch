@@ -77,6 +77,10 @@ avgconf search --out /tmp/avgconf_smoke --config configs/smoke.yaml -v
 = `conformers.energies` 行数 = 3；每帧注释首 token 是 G_total（hartree）；
 `best_conformer.xyz` 坐标等于 G-min 帧；`opt/` 有 64 个逐帧目录、`thermo/` 有 3 个。
 
+> 重复整链路的第二次真实跑得到 best G = `-230.558908 Eh`（与本次相差约 7e-6 Eh，
+> 0.004 kcal/mol）。种子确定但 GPU 浮点不是逐位一致，这与原设计"验收用能量容差、
+> 不用文件哈希"的口径一致。
+
 ## 3. 复用与分层重算
 
 | 操作 | 结果 | wall |

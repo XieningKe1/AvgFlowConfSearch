@@ -143,8 +143,12 @@ class MoleculeRun:
             "search_status": self.search_summary.get("status"),
             "n_frames": self.generation_summary.get("n_frames", 0),
             "n_accepted": self.generation_summary.get("n_accepted", 0),
-            "yield_tier": self.generation_summary.get("yield_tier")
-            or self.search_summary.get("yield_tier"),
+            "yield_tier": (
+                "-"
+                if self.generation_summary.get("status") == "skipped"
+                else self.generation_summary.get("yield_tier")
+                or self.search_summary.get("yield_tier")
+            ),
             "n_conformers": self.search_summary.get("n_conformers", 0),
             "thermo_status": self.search_summary.get("thermo_status", "skipped"),
             "best_energy": self.search_summary.get("best_energy") or {},
@@ -331,6 +335,13 @@ def run_batch(
     # -- phase 2: CPU refinement ------------------------------------------
     if stage in {"all", "cpu"}:
         for run in runs:
+            if dry_run:
+                # No fabricated refinement result: record the stage as skipped.
+                run.search_summary = {"status": "skipped"}
+                run.status = "skipped"
+                _write_molecule_summary(out_root, run)
+                _flush_manifest(out_root, manifest, runs)
+                continue
             generation = run.generation_summary
             if generation.get("status") != "complete" or not generation.get("accepted_xyz"):
                 run.status = "waiting"
