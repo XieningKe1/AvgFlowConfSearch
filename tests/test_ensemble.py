@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 from rdkit import Chem
 from rdkit.Chem import AllChem
+from rdkit.Chem import rdMolTransforms
 
 from avgconf import ensemble as ensemble
 from avgconf.ensemble import OptimizedConformer
@@ -39,6 +40,29 @@ def _distinct_conformers(smiles: str, seeds=(7, 8, 9, 10)) -> tuple[tuple[str, .
         trial = Chem.Mol(molecule)
         if AllChem.EmbedMolecule(trial, randomSeed=int(seed), useRandomCoords=True) != 0:
             raise AssertionError(f"RDKit failed to embed {smiles}")
+        coords.append(trial.GetConformer().GetPositions().copy())
+    return symbols, coords
+
+
+def _torsion_conformers(
+    smiles: str, angles=(0.0, 90.0, 180.0, 270.0)
+) -> tuple[tuple[str, ...], list[np.ndarray]]:
+    """Deterministic distinct conformers: rotate one heavy-atom dihedral.
+
+    ETKDG embeddings can merge into one basin depending on the RDKit build;
+    a fixed dihedral rotation is geometry-exact for every RDKit version.
+    """
+
+    molecule = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    if AllChem.EmbedMolecule(molecule, randomSeed=7, useRandomCoords=True) != 0:
+        raise AssertionError(f"RDKit failed to embed {smiles}")
+    symbols = _symbols(molecule)
+    heavy = [atom.GetIdx() for atom in molecule.GetAtoms() if atom.GetAtomicNum() > 1]
+    a, b, c, d = heavy[0], heavy[1], heavy[2], heavy[3]
+    coords: list[np.ndarray] = []
+    for angle in angles:
+        trial = Chem.Mol(molecule)
+        rdMolTransforms.SetDihedralDeg(trial.GetConformer(), a, b, c, d, float(angle))
         coords.append(trial.GetConformer().GetPositions().copy())
     return symbols, coords
 
@@ -111,7 +135,9 @@ def test_symmetry_aware_rmsd_merges_rotated_benzene() -> None:
 
 
 def test_energy_window_and_cap_are_applied_after_dedup() -> None:
-    symbols, frames = _distinct_conformers("CCOCC", seeds=(7, 8, 9, 10))
+    # Geometry-exact distinct conformers (ETKDG embeddings differ across RDKit
+    # builds and can collapse two seeds into one basin on CI).
+    symbols, frames = _torsion_conformers("CCCCO")
     # 0.001 hartree is 0.63 kcal: basin representatives sit at 0, 0.13 and
     # 0.63 kcal, so a 0.5 kcal window drops the third.
     energies_hartree = [-100.0, -99.9998, -99.999, -99.998]
@@ -123,7 +149,7 @@ def test_energy_window_and_cap_are_applied_after_dedup() -> None:
     ]
     selection = ensemble.select_candidates(
         conformers,
-        mapped_smiles="CCOCC",
+        mapped_smiles="CCCCO",
         energy_window_kcal=0.5,
         rmsd_threshold_angstrom=0.5,
         max_retained=10,
