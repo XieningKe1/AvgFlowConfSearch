@@ -54,8 +54,8 @@ Boltzmann 权重可以直接比较；部分失败或降级的结果不会被写�
 | **B — search** | 纯 CPU | 读 `accepted.xyz`，对每帧做 GFN2-xTB（`normal`）优化 → 无条件 post-opt 立体复检 → 对称性感知重原子 RMSD（< 0.5 Å）去重 → 6 kcal 电子窗 → 对 top100 池做 HF-3c 单点与 GFN2-xTB mRRHO（几何命中数不足时升级到 `all`）。产物：`conformers.xyz`、`conformers.energies`、`best_conformer.xyz`、`thermo.json` 与 manifest。 |
 
 设计上替换的是**构象搜索**，不是能量计算：AvgFlow 只给几何，所有能量与排序由
-xTB/ORCA 层完成。科学依据见 [docs/WORKFLOW.md](docs/WORKFLOW.md)，每一项取舍的
-实测证据见 [docs/CALIBRATION.md](docs/CALIBRATION.md)。
+xTB/ORCA 层完成。科学依据见 [docs/WORKFLOW.zh-CN.md](docs/WORKFLOW.zh-CN.md)，每一项取舍的
+实测证据见 [docs/CALIBRATION.zh-CN.md](docs/CALIBRATION.zh-CN.md)。
 
 **适用范围**：单片段有机小分子（`natoms < 100`）、元素在 AvgFlow 白名单内、
 立体化学显式指定、气相、不接受已定义的 N 立体中心。
@@ -88,11 +88,12 @@ avgconf/                     # 主（CPU）包；从不 import jax
   cli.py                     # argparse 入口
 scripts/avgflow_generate.py  # 唯一 import jax/flax 的文件；跑在 AvgFlow venv 里
 MANIFEST.in                  # sdist 内容（docs、examples、launcher、许可文件）
+environment.yml              # conda 环境（推荐安装，Python 3.11）
 configs/
   default.yaml               # 公开默认值（引擎路径故意留空）
   local.example.yaml         # 机器模板 -> 复制为 local.yaml（已 gitignore）
   smoke.yaml                 # 非科学 smoke 门槛
-docs/                        # WORKFLOW、CONTRACTS、CALIBRATION、GPU、SMOKE
+docs/                        # WORKFLOW、CONTRACTS、CALIBRATION、GPU、SMOKE（含 *.zh-CN.md）
 examples/molecules.yaml      # 三个示例输入
 tests/                       # 离线套件 + 带标记的 gpu/qc 测试
 ```
@@ -123,23 +124,75 @@ tests/                       # 离线套件 + 带标记的 gpu/qc 测试
 
 要求：Linux、Python ≥ 3.10（3.11 实测）、RDKit。CPU 路径和离线测试套件不需要 GPU。
 
+推荐 **conda 安装**。本文把安装分成两条路径：**给人用的**（conda，推荐）和
+**给 AI agent / CI 用的**（全脚本、无交互）。两条路径装的是同一个 checkout。
+
+### 3.1 给人用 —— 推荐 conda
+
+推荐 conda 的原因：RDKit 与科学计算栈由 conda-forge 提供一套一致的二进制，
+避免 pip/ABI 版本错配。`environment.yml` 固定 Python 3.11。
+
 ```bash
-git clone <this-repo> AvgFlowConfSearch
-cd AvgFlowConfSearch
+# 1) 创建并激活环境
+conda env create -f environment.yml
+conda activate avgconf
+
+# 2) 以 editable 方式安装本 checkout
+#    （GPU launcher 在仓库里，不属于 wheel）
 python -m pip install -e ".[dev]"
+
+# 3) 离线测试套件 —— 不需要 GPU / xTB / ORCA
+pytest -q                      # 预期：205 passed, 3 skipped
+
+# 4) 配置引擎路径，然后自检
+cp configs/local.example.yaml configs/local.yaml
+$EDITOR configs/local.yaml     # AvgFlow、xTB、ORCA 的绝对路径
+avgconf --config configs/local.yaml doctor
 ```
 
 `.[dev]` 会安装 `pytest`。运行时依赖是 `numpy`、`rdkit`、`pyyaml`；详见
-`requirements.txt` 与 `pyproject.toml`。
+`environment.yml`、`requirements.txt` 与 `pyproject.toml`。
 
-### GPU 生成需要 checkout / editable 安装
+**没有 conda 时的 pip 方案**：
+
+```bash
+python -m venv .venv && . .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m pip install -e ".[dev]"
+pytest -q
+```
+
+### 3.2 给 AI agent / 自动化
+
+同样步骤的非交互版本。在仓库根目录执行，用 `conda run -n avgconf` 避免 shell 激活：
+
+```bash
+conda env create -f environment.yml
+conda run -n avgconf python -m pip install -e ".[dev]"
+conda run -n avgconf avgconf --version          # avgconf 0.1.0
+conda run -n avgconf pytest -q                  # 205 passed, 3 skipped
+
+# 填好 configs/local.yaml 之后：
+conda run -n avgconf avgconf --config configs/local.yaml doctor --json
+```
+
+Agent 注意事项：
+
+- 先读 [AGENTS.md](AGENTS.md)：黄金规则、配置布局、验证命令、仓库地图和本项目特有的坑；
+- `configs/default.yaml` 的引擎路径故意留空；本机路径放 `configs/local.yaml`（gitignore）。
+  不要提交该文件、权重（`*.pkl`）、运行产物或 `runs/`；
+- CI 用 pip 路径跑 Python 3.10/3.11（conda 面向交互/GPU 机器，不是 CI 必需）；
+- GPU 阶段必须从 checkout/editable 安装（见下一节）；只装 wheel 仍可跑
+  `search`/`status`/`report`。
+
+### 3.3 GPU 生成需要 checkout / editable 安装
 
 GPU 启动器是仓库里的 `scripts/avgflow_generate.py`，由 **AvgFlow 自己的 venv**
 执行，主环境从不 import 它。它不属于 `avgconf` wheel，所以**只装 wheel 不能生成
 构象**：`avgconf doctor` 的 `launcher` 检查会失败，生成在碰 GPU 之前就停止。需要
 Stage A 时请从源码 checkout（或 `-e .`）安装。
 
-### 外部软件（不随仓库分发）
+### 3.4 外部软件（不随仓库分发）
 
 | 组件 | 用途 | 许可 / 条款 |
 |---|---|---|
@@ -154,7 +207,7 @@ Stage A 时请从源码 checkout（或 `-e .`）安装。
 Stage A 需要 pinned CUDA-12 JAX 构建支持的 NVIDIA GPU：**计算能力 ≥ 5.2**
 （Maxwell 及更新）、Linux 驱动 **≥ 525**；默认 batch 在典型药物分子尺寸下建议
 **≥ 8 GiB 显存**。Blackwell 等很新的架构未在 jax 0.5.0 下验证。完整的支持矩阵、
-驱动/JAX 版本与接入清单见 [docs/GPU.md](docs/GPU.md)；完整许可表见 `THIRD_PARTY.md`。
+驱动/JAX 版本与接入清单见 [docs/GPU.zh-CN.md](docs/GPU.zh-CN.md)；完整许可表见 `THIRD_PARTY.md`。
 
 ---
 
@@ -364,7 +417,7 @@ avgconf --config configs/local.yaml --config configs/smoke.yaml run \
 
 ## 8 本机真实 smoke
 
-[docs/SMOKE.md](docs/SMOKE.md) 记录了一次真实的 GPU + xTB + ORCA 运行（2026-12-09，
+[docs/SMOKE.zh-CN.md](docs/SMOKE.zh-CN.md) 记录了一次真实的 GPU + xTB + ORCA 运行（2026-12-09，
 GTX 1070 Ti、xTB 6.7.1、ORCA 6.1.1），配置为 `configs/smoke.yaml`：
 
 - 2-丁醇 `C[C@H](O)CC`：64 帧生成 → 64 帧通过立体门 → 64/64 GFN2 优化 →
@@ -410,7 +463,7 @@ pytest -q -m slow                  # 长测试 / 端到端
 
 **为什么不能用 GFN2 单点排序？** 200 个构象上 Spearman 0.566，`SP ≤ min+3 kcal`
 预筛只召回 42% 的真低能帧；GFN-FF（0.680 / 1.11 kcal）和 `loose`（0.88 kcal）也
-不够准。见 [docs/WORKFLOW.md §3.1](docs/WORKFLOW.md)。
+不够准。见 [docs/WORKFLOW.zh-CN.md §3.1](docs/WORKFLOW.zh-CN.md)。
 
 **为什么没有 CREST 回退？** 生成引擎是硬依赖。GPU/checkpoint/产率有问题时，分子
 以稳定失败码失败；静默换引擎会混用方法栈，产出不可比较的数据。
@@ -439,7 +492,7 @@ pytest -q -m slow                  # 长测试 / 端到端
 确定性派生，但 GPU 浮点不是逐位一致（同 batch 帧间约 2×10⁻⁶ Å 差异）。验收请用
 能量容差，不要用文件哈希。
 
-**文档里的数字来自本项目吗？** 不是。`docs/CALIBRATION.md` 与 `docs/WORKFLOW.md`
+**文档里的数字来自本项目吗？** 不是。`docs/CALIBRATION.zh-CN.md` 与 `docs/WORKFLOW.zh-CN.md`
 里的标定证据来自上游 RPH 项目；上面那次 smoke 是本发行版唯一的实测证据，而且用的是
 非科学配置。
 
@@ -463,11 +516,11 @@ AvgFlow 权重受 NVIDIA Open Model License 约束，xTB 是 LGPL-3.0，ORCA 需
 
 | 文档 | 内容 |
 |---|---|
-| [docs/WORKFLOW.md](docs/WORKFLOW.md) | 科学设计：两阶段流水线、阶段职责、为什么必须 GFN2、立体门、去重、6 kcal、top100 + hit guard、失败矩阵、成本模型、限制 |
-| [docs/CONTRACTS.md](docs/CONTRACTS.md) | 冻结接口：函数签名、文件格式、manifest 字段、CLI 摘要 |
-| [docs/CALIBRATION.md](docs/CALIBRATION.md) | 上游 RPH 标定跑的实测证据，以及在本机重测的方法 |
-| [docs/SMOKE.md](docs/SMOKE.md) | 本发行版的真实端到端验证记录（GPU + xTB + ORCA） |
-| [docs/GPU.md](docs/GPU.md) | GPU 栈、驱动/JAX 兼容性、新机器接入清单、多卡/双节点布局 |
+| [docs/WORKFLOW.zh-CN.md](docs/WORKFLOW.zh-CN.md) | 科学设计：两阶段流水线、阶段职责、为什么必须 GFN2、立体门、去重、6 kcal、top100 + hit guard、失败矩阵、成本模型、限制 |
+| [docs/CONTRACTS.zh-CN.md](docs/CONTRACTS.zh-CN.md) | 冻结接口：函数签名、文件格式、manifest 字段、CLI 摘要 |
+| [docs/CALIBRATION.zh-CN.md](docs/CALIBRATION.zh-CN.md) | 上游 RPH 标定跑的实测证据，以及在本机重测的方法 |
+| [docs/SMOKE.zh-CN.md](docs/SMOKE.zh-CN.md) | 本发行版的真实端到端验证记录（GPU + xTB + ORCA） |
+| [docs/GPU.zh-CN.md](docs/GPU.zh-CN.md) | GPU 栈、驱动/JAX 兼容性、新机器接入清单、多卡/双节点布局 |
 | [AGENTS.md](AGENTS.md) | AI coding agent 操作手册：黄金规则、环境、验证命令、仓库地图、常见坑 |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | 开发环境、测试、代码原则、PR 清单 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本历史 |

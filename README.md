@@ -97,11 +97,12 @@ avgconf/                     # main (CPU) package; never imports jax
   cli.py                     # argparse entry point
 scripts/avgflow_generate.py  # the only jax/flax importer; runs in the AvgFlow venv
 MANIFEST.in                  # sdist contents (docs, examples, launcher, licence files)
+environment.yml              # conda env (recommended install; Python 3.11)
 configs/
   default.yaml               # public defaults (engine paths empty on purpose)
   local.example.yaml         # machine template -> copy to local.yaml (gitignored)
   smoke.yaml                 # tiny non-scientific gates for smoke runs
-docs/                        # WORKFLOW, CONTRACTS, CALIBRATION, GPU, SMOKE
+docs/                        # WORKFLOW, CONTRACTS, CALIBRATION, GPU, SMOKE (+ *.zh-CN.md)
 examples/molecules.yaml      # three example inputs
 tests/                       # offline suite + marked gpu/qc tests
 ```
@@ -142,16 +143,74 @@ the science:
 Requirements: Linux, Python ≥ 3.10 (3.11 tested), RDKit. The CPU path and the
 offline test suite need no GPU.
 
+There are two supported flows: one **for people** (conda, recommended) and one
+**for AI agents / CI** (fully scripted, no prompts). Both install the same
+package from this checkout.
+
+### 3.1 For humans — conda recommended
+
+Conda is the recommended install path: RDKit and the scientific stack come from
+conda-forge as one consistent binary set, which avoids the usual pip/ABI
+surprises. The environment file pins Python 3.11.
+
 ```bash
-git clone <this-repo> AvgFlowConfSearch
-cd AvgFlowConfSearch
+# 1) create and activate the environment
+conda env create -f environment.yml
+conda activate avgconf
+
+# 2) install this checkout in editable mode
+#    (the GPU launcher lives in the checkout and is not part of the wheel)
 python -m pip install -e ".[dev]"
+
+# 3) offline test suite — no GPU / xTB / ORCA needed
+pytest -q                      # expected: 205 passed, 3 skipped
+
+# 4) configure engine paths, then check the environment
+cp configs/local.example.yaml configs/local.yaml
+$EDITOR configs/local.yaml     # AvgFlow, xTB, ORCA paths
+avgconf --config configs/local.yaml doctor
 ```
 
 `.[dev]` adds `pytest`. Runtime dependencies are `numpy`, `rdkit`, `pyyaml`;
-see `requirements.txt` and `pyproject.toml`.
+see `environment.yml`, `requirements.txt` and `pyproject.toml`.
 
-### GPU generation requires a checkout / editable install
+**pip-only alternative** (if conda is not available):
+
+```bash
+python -m venv .venv && . .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m pip install -e ".[dev]"
+pytest -q
+```
+
+### 3.2 For AI agents / automation
+
+Non-interactive version of the same steps. Run from the repository root and use
+`conda run -n avgconf` so no shell activation is required:
+
+```bash
+conda env create -f environment.yml
+conda run -n avgconf python -m pip install -e ".[dev]"
+conda run -n avgconf avgconf --version          # avgconf 0.1.0
+conda run -n avgconf pytest -q                  # 205 passed, 3 skipped
+
+# after configs/local.yaml is filled in:
+conda run -n avgconf avgconf --config configs/local.yaml doctor --json
+```
+
+Agent notes:
+
+- Read [AGENTS.md](AGENTS.md) first: golden rules, config layout, verification
+  commands, repository map and the pitfalls specific to this project.
+- `configs/default.yaml` has empty engine paths on purpose; machine paths go in
+  `configs/local.yaml` (gitignored). Never commit that file, weights (`*.pkl`),
+  run outputs or `runs/`.
+- CI uses the pip path on Python 3.10/3.11 (conda is for interactive/GPU
+  machines, not required by CI).
+- The GPU stage requires a checkout/editable install (next section); wheel-only
+  installs can still run `search`/`status`/`report`.
+
+### 3.3 GPU generation requires a checkout / editable install
 
 The GPU launcher is `scripts/avgflow_generate.py`, executed by the **AvgFlow
 venv** — never imported by the main environment. It is not part of the `avgconf`
@@ -159,7 +218,7 @@ wheel, so a wheel-only install cannot generate conformers: `avgconf doctor`
 fails on the `launcher` check and generation stops before touching the GPU.
 Install from a source checkout (or `-e .`) when you need Stage A.
 
-### External software (not bundled)
+### 3.4 External software (not bundled)
 
 | Component | Used for | Licence / terms |
 |---|---|---|

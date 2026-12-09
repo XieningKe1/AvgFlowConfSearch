@@ -55,11 +55,17 @@ in docs are calibration evidence from the upstream project.
 
 - Linux, Python ≥ 3.10 (3.11 tested).
 - Main env dependencies: `numpy`, `rdkit`, `pyyaml`, `pytest` (`requirements.txt`).
-- Dev install:
+- **Recommended: conda** (RDKit + scientific stack from conda-forge as one
+  consistent binary set):
 
 ```bash
-python -m pip install -e ".[dev]"
+conda env create -f environment.yml     # pins Python 3.11
+conda activate avgconf
+python -m pip install -e ".[dev]"       # editable: the GPU launcher is not in the wheel
 ```
+
+- pip alternative:
+  `python -m venv .venv && . .venv/bin/activate && python -m pip install -r requirements.txt && python -m pip install -e ".[dev]"`.
 
 - **No GPU is needed for development or CI.** The offline suite mocks every
   backend.
@@ -90,6 +96,9 @@ avgconf --config configs/local.yaml --config configs/smoke.yaml ...
 Do **not** put your machine paths back into `configs/default.yaml`.
 
 ## 3. Verification commands
+
+The commands below assume the `avgconf` conda env is active. In a fresh shell,
+prefix them with `conda run -n avgconf` (e.g. `conda run -n avgconf pytest -q`).
 
 ```bash
 # 1) Fast offline suite — the minimum gate before any commit
@@ -131,10 +140,11 @@ add GPU generation to the default suite.
 | `avgconf/search.py` | CPU job: stereo → opt → post-opt → dedup → window → thermo |
 | `avgconf/pipeline.py` | batch orchestration, `--class gpu|cpu|all`, roll-up, run manifest |
 | `avgconf/report.py` / `avgconf/cli.py` / `avgconf/doctor.py` | status/report, argparse entry, env checks |
+| `environment.yml` | conda env for the recommended install (Python 3.11) |
 | `configs/default.yaml` | public defaults (paths empty) |
 | `configs/local.example.yaml` | machine template; copy to `configs/local.yaml` |
 | `configs/smoke.yaml` | tiny non-scientific gates for smoke runs (8 accepted / 3 retained) |
-| `docs/` | WORKFLOW (science), CONTRACTS (formats/CLI), CALIBRATION (upstream evidence), GPU, SMOKE |
+| `docs/` | WORKFLOW (science), CONTRACTS (formats/CLI), CALIBRATION (upstream evidence), GPU, SMOKE — English primary with `*.zh-CN.md` counterparts |
 
 ## 5. Common tasks
 

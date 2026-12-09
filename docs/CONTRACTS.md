@@ -1,95 +1,114 @@
-# 接口契约（开发协作版）
+# Interface Contracts (development edition)
 
-本文件是拆分并行开发时的**硬接口**：函数签名、文件产物、manifest/evidence 字段先冻结，
-再实现。改动接口必须同时改本文件。科学逻辑以 `docs/WORKFLOW.md` 为准，数值参数全部来自
-`configs/default.yaml`（不要在代码里写死）。
+> English | [简体中文](CONTRACTS.zh-CN.md)
 
-## 包结构
+This document is the **hard interface** used while the project was split across
+parallel workstreams: function signatures, file artifacts and manifest/evidence
+fields were frozen before implementation. Changing an interface requires
+changing this document at the same time. Scientific logic is governed by
+[WORKFLOW.md](WORKFLOW.md); all numerical parameters come from
+`configs/default.yaml` (never hardcoded in code).
+
+## Package structure
 
 ```text
 avgconf/
   __init__.py
-  errors.py          # 已冻结：ConfSearchError / PreflightError / GenerationError / SearchError
-  manifest.py        # 已冻结：sha256_file / hash_json / atomic_write_json / read_json / write_jsonl_atomic / read_jsonl
-  xyz.py             # 已冻结：Frame / read_frames / write_frames / count_frames / relative_energies_kcal / write_energy_table
-  config.py          # 已冻结：load_config() -> Config（dataclass 树，见文件）
-  molecule.py        # 已冻结：MoleculeSpec / load_molecules
-  preflight.py       # GPU 静态预检（无 jax）
-  generate.py        # GPU job 编排（subprocess 调 scripts/avgflow_generate.py）
-  stereo.py          # 立体化学门（从 RPH utils/stereo_filter.py 移植，逻辑不变）
-  ensemble.py        # 去重/能量窗/排序（从 RPH utils/conformer_ensemble.py 移植）
-  thermo.py          # HF-3c + mRRHO 聚合（从 RPH utils/thermo_ensemble.py 移植）
+  errors.py          # frozen: ConfSearchError / PreflightError / GenerationError / SearchError
+  manifest.py        # frozen: sha256_file / hash_json / atomic_write_json / read_json / write_jsonl_atomic / read_jsonl
+  xyz.py             # frozen: Frame / read_frames / write_frames / count_frames / relative_energies_kcal / write_energy_table
+  config.py          # frozen: load_config() -> Config (dataclass tree, see file)
+  molecule.py        # frozen: MoleculeSpec / load_molecules
+  preflight.py       # static GPU preflight (no jax)
+  generate.py        # GPU job orchestration (subprocess to scripts/avgflow_generate.py)
+  stereo.py          # stereo gate (ported from RPH utils/stereo_filter.py, logic unchanged)
+  ensemble.py        # dedup / energy window / ranking (ported from RPH utils/conformer_ensemble.py)
+  thermo.py          # HF-3c + mRRHO aggregation (ported from RPH utils/thermo_ensemble.py)
   qc/
     __init__.py
-    xtb.py           # GFN2 opt / --bhess --enso 子进程封装
-    orca.py          # HF-3c 单点封装
-  search.py          # CPU job 编排（stereo -> opt -> post-opt -> dedup -> 6 kcal -> thermo）
-  pipeline.py        # 批量编排（generate -> search、--class、--recompute）
-  report.py          # status/report 读取 manifest
-  cli.py             # argparse 入口
+    xtb.py           # GFN2 opt / --bhess --enso subprocess wrapper
+    orca.py          # HF-3c single-point wrapper
+  search.py          # CPU job orchestration (stereo -> opt -> post-opt -> dedup -> 6 kcal -> thermo)
+  pipeline.py        # batch orchestration (generate -> search, --class, --recompute)
+  report.py          # status/report reads manifests
+  cli.py             # argparse entry point
 scripts/
-  avgflow_generate.py  # 唯一 import jax/flax 的脚本，跑在 avgflow venv 里
+  avgflow_generate.py  # the only jax/flax importer; runs inside the avgflow venv
 ```
 
-## 归属与写作用域（并行开发）
+## Ownership and write scopes (parallel development)
 
-| 负责人 | 文件 |
+| Owner | Files |
 |---|---|
-| chemistry-core | `avgconf/stereo.py`、`avgconf/ensemble.py`、`avgconf/thermo.py`、`tests/test_stereo*.py`、`tests/test_ensemble.py`、`tests/test_thermo.py` |
-| qc-runners | `avgconf/qc/__init__.py`、`avgconf/qc/xtb.py`、`avgconf/qc/orca.py`、`tests/test_qc_xtb.py`、`tests/test_qc_orca.py` |
-| gpu-generation | `avgconf/preflight.py`、`avgconf/generate.py`、`scripts/avgflow_generate.py`、`tests/test_preflight.py`、`tests/test_generate.py` |
-| lead | `avgconf/{errors,manifest,xyz,config,molecule}.py`、`search.py`、`pipeline.py`、`report.py`、`cli.py`、集成测试、README/docs 收口 |
+| chemistry-core | `avgconf/stereo.py`, `avgconf/ensemble.py`, `avgconf/thermo.py`, `tests/test_stereo*.py`, `tests/test_ensemble.py`, `tests/test_thermo.py` |
+| qc-runners | `avgconf/qc/__init__.py`, `avgconf/qc/xtb.py`, `avgconf/qc/orca.py`, `tests/test_qc_xtb.py`, `tests/test_qc_orca.py` |
+| gpu-generation | `avgconf/preflight.py`, `avgconf/generate.py`, `scripts/avgflow_generate.py`, `tests/test_preflight.py`, `tests/test_generate.py` |
+| lead | `avgconf/{errors,manifest,xyz,config,molecule}.py`, `search.py`, `pipeline.py`, `report.py`, `cli.py`, integration tests, README/docs wrap-up |
 
-只写自己范围内的文件；跨范围需求发消息给 lead。所有模块允许 `from avgconf.errors import ...`、
-`from avgconf.manifest import ...`、`from avgconf.xyz import ...`、`from avgconf.config import ...`。
+Only write files in your own scope; send cross-scope requests to the lead. All
+modules may use `from avgconf.errors import ...`,
+`from avgconf.manifest import ...`, `from avgconf.xyz import ...`,
+`from avgconf.config import ...`.
 
-## 冻结点 1：`avgconf/stereo.py`（移植）
+## Frozen point 1: `avgconf/stereo.py` (port)
 
-来源：`~/RPH/rph_core/utils/stereo_filter.py`（788 行）。要求：
+Source: `~/RPH/rph_core/utils/stereo_filter.py` (788 lines). Requirements:
 
-- 保持全部公开 API 与行为：`StereoError`、`StereoCenter`、`StereoTargets`、`StereoFrame`、
-  `StereoPass`、`RawFrame`、`read_xyz_frames`、`write_xyz_frames_atomic`、
-  `extract_stereo_targets`、`evaluate_frame`、`filter_raw_frames`、`filter_post_opt_frames`。
-- **不改变科学逻辑**：`AssignStereochemistryFrom3D` + `AssignStereochemistry(cleanIt=True, force=True)`；
-  镜像救援写入镜像坐标；E/Z 用同一套标签；N 中心显式定义 -> `StereoError`；
-  不确定手性 -> `StereoError`；`post_opt` 不做镜像救援。
-- 去掉 docstring 里的 RPH/V5/F2 专有叙述，保留科学解释与契约说明。
-- 不 import RPH；只需 numpy + rdkit + 标准库。
-- 移植 `~/RPH/tests/test_v5_stereo_filter.py`（191 行）到 `tests/test_stereo_filter.py`，只改 import。
+- keep the full public API and behaviour: `StereoError`, `StereoCenter`,
+  `StereoTargets`, `StereoFrame`, `StereoPass`, `RawFrame`, `read_xyz_frames`,
+  `write_xyz_frames_atomic`, `extract_stereo_targets`, `evaluate_frame`,
+  `filter_raw_frames`, `filter_post_opt_frames`.
+- **do not change the scientific logic**: `AssignStereochemistryFrom3D` +
+  `AssignStereochemistry(cleanIt=True, force=True)`; global-mirror rescue writes
+  mirrored coordinates; E/Z uses the same label set; a defined N centre ->
+  `StereoError`; ambiguous chirality -> `StereoError`; `post_opt` does no mirror
+  rescue.
+- remove RPH/V5/F2-specific narrative from docstrings, keeping the scientific
+  explanation and contract description.
+- do not import RPH; only numpy + rdkit + the standard library are needed.
+- port `~/RPH/tests/test_v5_stereo_filter.py` (191 lines) to
+  `tests/test_stereo_filter.py`, changing imports only.
 
-## 冻结点 2：`avgconf/ensemble.py`（移植）
+## Frozen point 2: `avgconf/ensemble.py` (port)
 
-来源：`~/RPH/rph_core/utils/conformer_ensemble.py`（555 行）。保持：
+Source: `~/RPH/rph_core/utils/conformer_ensemble.py` (555 lines). Keep:
 
-- `XyzEnsembleFrame`、`OptimizedConformer`、`Basin`、`CandidateSelection`、`SymmetryAwareRmsd`、
-  `read_ensemble_frames`、`write_ensemble_frames`、`write_energy_table`、`relative_energies_kcal`、
-  `select_candidates`、`geometry_rule_hit`、`reaction_center_angle`、`count_geometry_hits`、
-  `DEFAULT_GEOMETRY_RULE`、`HARTREE_TO_KCAL`。
-- 去重必须是**对称性感知重原子 GetBestRMS、能量升序贪心、0.5 Å**；窗口先作用于唯一盆地再截断；
-  `basins` 记录全部唯一盆地（`n_unique_basins` 与 cap 无关）。
-- 不 import RPH；只需 numpy + rdkit。
-- 移植 `~/RPH/tests/test_v5_conformer_ensemble.py`（227 行）到 `tests/test_ensemble.py`，只改 import。
+- `XyzEnsembleFrame`, `OptimizedConformer`, `Basin`, `CandidateSelection`,
+  `SymmetryAwareRmsd`, `read_ensemble_frames`, `write_ensemble_frames`,
+  `write_energy_table`, `relative_energies_kcal`, `select_candidates`,
+  `geometry_rule_hit`, `reaction_center_angle`, `count_geometry_hits`,
+  `DEFAULT_GEOMETRY_RULE`, `HARTREE_TO_KCAL`.
+- deduplication must be **symmetry-aware heavy-atom GetBestRMS,
+  energy-ascending greedy, 0.5 Å**; the window applies to unique basins first
+  and truncates afterwards; `basins` records all unique basins
+  (`n_unique_basins` is independent of the cap).
+- do not import RPH; only numpy + rdkit are needed.
+- port `~/RPH/tests/test_v5_conformer_ensemble.py` (227 lines) to
+  `tests/test_ensemble.py`, changing imports only.
 
-## 冻结点 3：`avgconf/thermo.py`（移植）
+## Frozen point 3: `avgconf/thermo.py` (port)
 
-来源：`~/RPH/rph_core/utils/thermo_ensemble.py`（609 行）。保持：
+Source: `~/RPH/rph_core/utils/thermo_ensemble.py` (609 lines). Keep:
 
-- `ThermoOptions`、`ThermoCandidate`、`ThermoRecord`、`ThermoEnsemble`、`select_thermo_pool`、
-  `run_thermo_ensemble`、`write_thermo_artifacts`。
-- `top100` + hit-count guard -> `all_escalated`；`G = E_HF3c + G_RRHO`；Boltzmann 布居；
-  只保留成功 G 帧；`thermo_status` complete/incomplete；成功 G 帧 < `min_retained` -> `ok=False`。
-- 依赖改为 `from avgconf.manifest import atomic_write_json`、`from avgconf.ensemble import ...`。
-- 移植 `~/RPH/tests/test_v5_thermo_ensemble.py`（337 行）到 `tests/test_thermo.py`，只改 import；
-  删除/改写任何依赖 `rph_core.utils.json_io` 的断言。
+- `ThermoOptions`, `ThermoCandidate`, `ThermoRecord`, `ThermoEnsemble`,
+  `select_thermo_pool`, `run_thermo_ensemble`, `write_thermo_artifacts`.
+- `top100` + hit-count guard -> `all_escalated`; `G = E_HF3c + G_RRHO`;
+  Boltzmann populations; keep only successful G frames; `thermo_status`
+  complete/incomplete; successful G frames < `min_retained` -> `ok=False`.
+- dependencies become `from avgconf.manifest import atomic_write_json`,
+  `from avgconf.ensemble import ...`.
+- port `~/RPH/tests/test_v5_thermo_ensemble.py` (337 lines) to
+  `tests/test_thermo.py`, changing imports only; delete or rewrite any
+  assertion that depends on `rph_core.utils.json_io`.
 
-## 冻结点 4：`avgconf/qc/xtb.py`
+## Frozen point 4: `avgconf/qc/xtb.py`
 
 ```python
 @dataclass
 class XtbOptResult:
     success: bool
     energy_hartree: float | None
-    coords: np.ndarray | None          # (natoms, 3) 优化后坐标
+    coords: np.ndarray | None          # (natoms, 3) optimised coordinates
     symbols: tuple[str, ...]
     output_xyz: Path | None            # <out_dir>/xtbopt.xyz
     log_path: Path | None              # <out_dir>/xtb.out
@@ -136,19 +155,22 @@ def enso_thermo(
 ) -> XtbThermoResult
 ```
 
-命令必须与 RPH 逐字一致（见 `~/RPH/rph_core/utils/xtb_runner.py:optimize` 与
-`~/RPH/rph_core/steps/conformer_search/xtb_thermo.py:run_xtb_enso`）：
+The commands must match RPH verbatim (see `~/RPH/rph_core/utils/xtb_runner.py:optimize`
+and `~/RPH/rph_core/steps/conformer_search/xtb_thermo.py:run_xtb_enso`):
 
-- opt：`xtb in.xyz --opt [level] [--cycles N] -P nproc --chrg q [--uhf u] [--gfn 2 --alpb solvent]`，
-  cwd=每构象独立目录；能量从 `xtbopt.xyz` 第二行第一个浮点数解析。
-- enso：写 `xcontrol`（`$thermo temp/sthr/imagthr` + `$symmetry maxat=1000` + `$end`），
-  xyz -> `.coord`（Angstrom -> Bohr），命令
-  `xtb enso_input.coord --gfn 2 --bhess normal --enso --chrg q --uhf u --parallel n -I xcontrol`；
-  解析 `xtb_enso.json` 的 `G(T)` / `energy` / `free energy` / `number of imags`，校验
-  `|free energy - energy - G(T)| <= 1e-7`。`OMP_STACKSIZE` 默认删除（None 时不要继承）。
-- 失败是数据不是异常：返回 `success=False` + `error`；超时同理。
+- opt: `xtb in.xyz --opt [level] [--cycles N] -P nproc --chrg q [--uhf u] [--gfn 2 --alpb solvent]`,
+  cwd = a per-conformer directory; the energy is parsed from the first float on
+  the second line of `xtbopt.xyz`.
+- enso: write `xcontrol` (`$thermo temp/sthr/imagthr` + `$symmetry maxat=1000` +
+  `$end`), convert xyz -> `.coord` (Angstrom -> Bohr), command
+  `xtb enso_input.coord --gfn 2 --bhess normal --enso --chrg q --uhf u --parallel n -I xcontrol`;
+  parse `G(T)` / `energy` / `free energy` / `number of imags` from
+  `xtb_enso.json`, and verify `|free energy - energy - G(T)| <= 1e-7`.
+  `OMP_STACKSIZE` is removed by default (do not inherit it when None).
+- failure is data, not an exception: return `success=False` + `error`; the same
+  applies to timeouts.
 
-## 冻结点 5：`avgconf/qc/orca.py`
+## Frozen point 5: `avgconf/qc/orca.py`
 
 ```python
 @dataclass
@@ -173,21 +195,24 @@ def single_point(
 ) -> OrcaResult
 ```
 
-- 输入：`<out_dir>/sp.inp`，内容
+- input: `<out_dir>/sp.inp`, containing
   ```
   ! HF-3c
   %maxcore <mb>
   %pal nprocs <n> end
   * xyz <charge> <spin>
-  <坐标行>
+  <coordinate lines>
   *
   ```
-  （`method` 为 `HF-3c` 时不追加 basis；`extra_route` 原样拼在 `!` 行尾。）
-- 运行：`<binary> sp.inp`，cwd=`out_dir`，注入 `LD_LIBRARY_PATH`（若配置）。
-- 成功判据：进程 rc==0 且输出含 `ORCA TERMINATED NORMALLY` 且能解析最后一个
-  `FINAL SINGLE POINT ENERGY`。失败保留 `.out` 诊断。
+  (when `method` is `HF-3c`, no basis is appended; `extra_route` is appended
+  verbatim to the end of the `!` line.)
+- run: `<binary> sp.inp`, cwd=`out_dir`, injecting `LD_LIBRARY_PATH` (if
+  configured).
+- success criterion: process rc==0 and the output contains
+  `ORCA TERMINATED NORMALLY` and the last `FINAL SINGLE POINT ENERGY` can be
+  parsed. On failure, keep the `.out` diagnostics.
 
-## 冻结点 6：`avgconf/preflight.py`
+## Frozen point 6: `avgconf/preflight.py`
 
 ```python
 @dataclass
@@ -209,13 +234,17 @@ def preflight_molecule(
 ) -> PreflightReport
 ```
 
-- 静态检查（无 jax）：avgflow 路径存在（repo/python/checkpoint/generation_config）；
-  SMILES 可解析、单片段、`AddHs` 原子数 `< avgflow.max_atoms_exclusive`、
-  元素在 AvgFlow 35 元素白名单内；`extract_stereo_targets(require_explicit=...)` 通过。
-- `check_gpu=True` 时用 `nvidia-smi -L` 判断（不 import jax）；失败抛 `PreflightError(code="no_gpu")`。
-- 所有失败抛 `PreflightError(code=...)`，code 用短横线小写字符串。
+- static checks (no jax): avgflow paths exist
+  (repo/python/checkpoint/generation_config); SMILES parses, single fragment,
+  `AddHs` atom count `< avgflow.max_atoms_exclusive`, elements inside the
+  AvgFlow 35-element whitelist; `extract_stereo_targets(require_explicit=...)`
+  succeeds.
+- when `check_gpu=True`, use `nvidia-smi -L` (do not import jax); failure raises
+  `PreflightError(code="no_gpu")`.
+- all failures raise `PreflightError(code=...)` with a lowercase hyphenated
+  code string.
 
-## 冻结点 7：`avgconf/generate.py`
+## Frozen point 7: `avgconf/generate.py`
 
 ```python
 @dataclass
@@ -245,26 +274,31 @@ def run_generation(
 ) -> GenerationResult
 ```
 
-- 目录：直接使用 `out_dir`（pipeline 传入 `<out>/<molecule_id>/00_generate`）。
-- 复用：`generation_manifest.json` `complete=true` 且 raw/accepted 的 sha256 与帧数、
-  symbols、smiles、checkpoint sha、generation-config sha 全部匹配时直接复用（不碰 GPU）。
-- 调 launcher：`scripts/avgflow_generate.py`，参数集合与 RPH 适配器一致
-  （`--repo/--checkpoint/--smiles/--n-seeds/--target-accepted/--round-size/--seed/--np-seed/
-  --device/--batch/--batch-fallbacks/--steps/--solver/--t-schedule/--max-atoms/--out`，
-  以及 3 个 stereo boolean flag、`--generation-config`）。
-- 退出码映射：10 -> `no_gpu`、11 -> `oom`、12 -> `atom_limit`、13 -> `checkpoint`、
-  14 -> `low_stereo_yield`；其余非零按 `oom`。**绝不**把失败写成 `complete`。
-- seed：`job_seed = int(sha256(json({molecule_id, smiles, checkpoint_sha, n_steps}))[:8], 16)`，
-  `np_seed = job_seed ^ 0x5EED`；同一输入重跑可复现。写入 manifest。
-- GPU 文件锁：`<run_root>/.avgflow_gpu.lock` 用 `fcntl.flock` 非阻塞（run_root 是
-  `avgconf run/generate` 的 `--out`，不是单个 molecule 目录；同一输出根同一时刻只允许
-  一个生成进程）。
-  拿不到 -> `GenerationError(..., exit_code=11, reason="gpu_busy")`。
-  **不要**在每个 molecule 目录各放一把锁。
-- dry-run：写 `generation_manifest.json`（`status="skipped"`, `synthetic=true`,
-  `files=[]`, `complete=false`）并返回 `status="skipped"`；不生成假 done 资产。
+- directory: use `out_dir` directly (the pipeline passes
+  `<out>/<molecule_id>/00_generate`).
+- reuse: when `generation_manifest.json` has `complete=true` and the
+  raw/accepted sha256 values, frame counts, symbols, smiles, checkpoint sha and
+  generation-config sha all match, reuse directly (without touching the GPU).
+- launcher call: `scripts/avgflow_generate.py`, with the same argument set as
+  the RPH adapter (`--repo/--checkpoint/--smiles/--n-seeds/--target-accepted/--round-size/--seed/--np-seed/
+  --device/--batch/--batch-fallbacks/--steps/--solver/--t-schedule/--max-atoms/--out`,
+  plus the 3 stereo boolean flags and `--generation-config`).
+- exit-code mapping: 10 -> `no_gpu`, 11 -> `oom`, 12 -> `atom_limit`,
+  13 -> `checkpoint`, 14 -> `low_stereo_yield`; any other non-zero is treated
+  as `oom`. **Never** write a failure as `complete`.
+- seeds: `job_seed = int(sha256(json({molecule_id, smiles, checkpoint_sha, n_steps}))[:8], 16)`,
+  `np_seed = job_seed ^ 0x5EED`; reruns with the same input are reproducible.
+  Write them into the manifest.
+- GPU file lock: `<run_root>/.avgflow_gpu.lock` with non-blocking
+  `fcntl.flock` (run_root is the `--out` of `avgconf run/generate`, not a
+  single molecule directory; one generation process per output root at a time).
+  Failure to acquire -> `GenerationError(..., exit_code=11, reason="gpu_busy")`.
+  **Do not** put one lock in every molecule directory.
+- dry-run: write `generation_manifest.json` (`status="skipped"`,
+  `synthetic=true`, `files=[]`, `complete=false`) and return
+  `status="skipped"`; do not produce fake done artifacts.
 
-## 冻结点 8：`avgconf/search.py`
+## Frozen point 8: `avgconf/search.py`
 
 ```python
 @dataclass
@@ -297,34 +331,42 @@ class SearchResult:
 
 def run_search(
     accepted_xyz: Path, config: Config, out_dir: Path, *,
-    generated_manifest: Path | None = None,   # 默认 accepted.xyz 的 sibling
-    molecule: MoleculeSpec | None = None,     # 默认从 generation manifest 重建
+    generated_manifest: Path | None = None,   # defaults to the sibling of accepted.xyz
+    molecule: MoleculeSpec | None = None,     # defaults to reconstruction from the generation manifest
     recompute: str = "none",                  # none | search | thermo | all
     dry_run: bool = False,
 ) -> SearchResult
 ```
 
-- 输入：GPU job 的 `accepted.xyz`（已镜像救援、已立体过滤），必须同时有
-  sibling `generation_manifest.json`；校验 accepted sha256 与 manifest 一致。
-  `generated_manifest` 里的 smiles/charge/multiplicity 是 search 的输入来源。
-- 流程（顺序固定，不猜）：
-  `raw accepted 复检（不重复 raw gate，只校验帧/原子序） -> GFN2 opt（每帧独立目录、失败 500 cycles 重试一次）
-   -> 无条件 post-opt stereo 复检（<0.95 failed，<0.99 warning） -> 对称性去重 0.5 Å
-   -> 6 kcal 电子窗 -> [free_energy_only] top100(+guard) HF-3c + mRRHO -> G 排序系综`
-  或 `[electronic_energy_only] 直接 GFN2 排序系综`。
-- 产物文件名固定：`accepted.xyz`、`stereo.jsonl`、`opt/conf_XXXX/`、`energies.jsonl`、
-  `basins.json`、`candidates.xyz`、`candidates.energies`、`thermo/`、`thermo.json`、
-  `conformers.xyz`、`conformers.energies`、`best_conformer.xyz`、`search_manifest.json`、`refine.log`。
-- 失败码（`failure_type`）：`low_stereo_yield`、`relaxation_failed`、`post_opt_stereo_failure`、
-  `no_optimized_conformers`、`insufficient_candidates`、`thermo_failed`、
-  `thermo_insufficient`、`final_stereo_violation`、`raw_hash_mismatch`、`atom_order_mismatch`。
-  热化学层的内部 reason（`thermo_failure_strict`、`thermo_no_valid_free_energy`、
-  `empty_thermo_pool`）统一归一到 `thermo_failed`；只有 `thermo_insufficient` 单独保留。
-- 最终硬断言：`conformers.xyz` 每帧通过目标立体、帧数 == `n_conformers` ==
-  `conformers.energies` 行数；`best_conformer` = 最低 G（或最低 E）帧。
-- `thermo_status`：complete / incomplete / skipped。
+- input: the GPU job's `accepted.xyz` (already mirror-rescued and stereo-gated);
+  a sibling `generation_manifest.json` must exist; verify that the accepted
+  sha256 matches the manifest. The smiles/charge/multiplicity in
+  `generated_manifest` are the input source for search.
+- pipeline (fixed order, no guessing):
+  `re-check raw accepted (do not repeat the raw gate; validate frames/atom order
+  only) -> GFN2 opt (per-frame directory, retry once with 500 cycles on
+  failure) -> unconditional post-opt stereo re-check (<0.95 failed, <0.99
+  warning) -> symmetry-aware dedup 0.5 Å -> 6 kcal electronic window ->
+  [free_energy_only] top100(+guard) HF-3c + mRRHO -> G-sorted ensemble`,
+  or `[electronic_energy_only] directly GFN2-sorted ensemble`.
+- artifact filenames are fixed: `accepted.xyz`, `stereo.jsonl`,
+  `opt/conf_XXXX/`, `energies.jsonl`, `basins.json`, `candidates.xyz`,
+  `candidates.energies`, `thermo/`, `thermo.json`, `conformers.xyz`,
+  `conformers.energies`, `best_conformer.xyz`, `search_manifest.json`,
+  `refine.log`.
+- failure codes (`failure_type`): `low_stereo_yield`, `relaxation_failed`,
+  `post_opt_stereo_failure`, `no_optimized_conformers`,
+  `insufficient_candidates`, `thermo_failed`, `thermo_insufficient`,
+  `final_stereo_violation`, `raw_hash_mismatch`, `atom_order_mismatch`.
+  Internal thermochemistry reasons (`thermo_failure_strict`,
+  `thermo_no_valid_free_energy`, `empty_thermo_pool`) are normalised to
+  `thermo_failed`; only `thermo_insufficient` is kept separate.
+- final hard assertions: every `conformers.xyz` frame passes the target
+  stereochemistry, frame count == `n_conformers` == `conformers.energies` rows;
+  `best_conformer` = the lowest-G (or lowest-E) frame.
+- `thermo_status`: complete / incomplete / skipped.
 
-## 冻结点 9：`avgconf/pipeline.py` + `avgconf/cli.py`
+## Frozen point 9: `avgconf/pipeline.py` + `avgconf/cli.py`
 
 ```python
 @dataclass
@@ -345,20 +387,27 @@ def run_batch(
 ) -> list[MoleculeRun]
 ```
 
-- `--class gpu` 只跑 generate；`--class cpu` 只跑 search（要求 generation 已完成，否则
-  `status="waiting"` 并记录）；`--class all` 先全部 generate 再全部 search（GPU 阶段完全
-  结束后再进 CPU，符合串行硬规则）。
-- 输出根目录：`<out>/<molecule_id>/00_generate`、`<out>/<molecule_id>/01_search`、
-  `<out>/<molecule_id>/molecule.json`（输入快照，`discover_molecules` 依赖）、
-  `<out>/<molecule_id>/molecule_summary.json`、`<out>/run_manifest.json`。
-- 单分子失败隔离：generate 阶段的 `PreflightError`/`GenerationError`（未真正启动 launcher
-  的失败）记为该 molecule `failed`，不中断同批其他分子。
-- `run_manifest.json`：schema_version、created/finished、config_sha256、engine versions、
-  每个 molecule 的 status 与关键计数。
-- CLI 子命令：`run`、`generate`、`search`、`status`、`report`、`doctor`。
-  全局：`--config FILE`（可重复，按顺序深合并，后者覆盖前者）、
-  `-v/--verbose`、`--version`。默认 `configs/default.yaml` 的引擎路径为空，
-  本机路径放 `configs/local.yaml`（gitignore）；`configs/local.example.yaml` 是模板。
+- `--class gpu` runs generate only; `--class cpu` runs search only (generation
+  must be complete, otherwise `status="waiting"` is recorded); `--class all`
+  runs generate for everything first, then search for everything (the CPU stage
+  starts only after the GPU stage has fully finished, matching the serial hard
+  rule).
+- output root: `<out>/<molecule_id>/00_generate`,
+  `<out>/<molecule_id>/01_search`,
+  `<out>/<molecule_id>/molecule.json` (input snapshot, required by
+  `discover_molecules`), `<out>/<molecule_id>/molecule_summary.json`,
+  `<out>/run_manifest.json`.
+- single-molecule failure isolation: `PreflightError`/`GenerationError` in the
+  generate stage (failures that did not really start the launcher) are recorded
+  as that molecule `failed`, without interrupting the rest of the batch.
+- `run_manifest.json`: schema_version, created/finished, config_sha256, engine
+  versions, and each molecule's status and key counts.
+- CLI subcommands: `run`, `generate`, `search`, `status`, `report`, `doctor`.
+  Global: `--config FILE` (repeatable, deep-merged in order, later wins),
+  `-v/--verbose`, `--version`. Engine paths in the default
+  `configs/default.yaml` are empty; machine paths go into
+  `configs/local.yaml` (gitignored); `configs/local.example.yaml` is the
+  template.
   - `run (--input FILE | --smiles S [--molecule-id ID] [--charge N]
     [--multiplicity N]) --out RUN [--class all|gpu|cpu] [--dry-run]
     [--recompute none|generate|search|thermo|all] [--limit N] [--json]`
@@ -371,11 +420,13 @@ def run_batch(
   - `status --out RUN [--molecule-id ID] [--json]`
   - `report --out RUN [--format text|md|csv] [--molecule-id ID] [--json]`
   - `doctor [--json]`
-- 退出码：0 全部成功（或无 molecule 失败；`skipped` 也算 0）；1 有 molecule
-  失败/等待；2 配置/输入错误；130 中断。`status`/`report`/`doctor` 是只读命令：
-  status/report 成功读取即返回 0，doctor 由必需项检查结果决定 0/1。
+- exit codes: 0 all successful (or no molecule failed; `skipped` also counts as
+  0); 1 any molecule failed/waiting; 2 configuration/input error; 130
+  interrupted. `status`/`report`/`doctor` are read-only: status/report return 0
+  as soon as they read successfully, doctor returns 0/1 based on required-check
+  results.
 
-## 文件契约（必须逐字实现）
+## File contracts (must be implemented verbatim)
 
 ### `generation_manifest.json`
 
@@ -468,7 +519,8 @@ def run_batch(
 }
 ```
 
-失败时 `status="failed"`、`failure_type` 写稳定码、`error` 写人话，已完成阶段的文件保留。
+On failure, `status="failed"`, `failure_type` carries the stable code, `error`
+carries a human-readable message, and the files from completed stages are kept.
 
 ### `run_manifest.json`
 
@@ -491,9 +543,12 @@ def run_batch(
 }
 ```
 
-## 测试要求
+## Testing requirements
 
-- `pytest -q` 必须全绿且**不依赖 GPU/ORCA/xTB**（全部 mock 或纯函数）。
-- 移植测试必须证明与 RPH 行为一致（同一输入同一断言）。
-- 标记：`@pytest.mark.gpu`、`@pytest.mark.qc`、`@pytest.mark.slow` 的真实后端测试默认跳过，
-  用 `pytest -m gpu` 显式运行。
+- `pytest -q` must be fully green and **must not depend on GPU/ORCA/xTB** (all
+  mocked or pure functions).
+- ported tests must prove behaviour parity with RPH (same input, same
+  assertions).
+- markers: real-backend tests marked `@pytest.mark.gpu`,
+  `@pytest.mark.qc`, `@pytest.mark.slow` are skipped by default and run
+  explicitly with `pytest -m gpu`.

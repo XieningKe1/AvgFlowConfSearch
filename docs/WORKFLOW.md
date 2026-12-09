@@ -1,500 +1,647 @@
-# AvgFlow 构象搜索工作流设计
+# AvgFlow Conformer-Search Workflow Design
 
-> 状态：科学口径冻结（2026-12-08 口径），实现完成（2026-12-09），接口契约见
-> `docs/CONTRACTS.md`。本文件描述**流程、判定逻辑与取舍**；函数签名、文件名、
-> manifest 字段、CLI 一律以 `CONTRACTS.md` 为准，本文不重复冻结细节。
+> English | [简体中文](WORKFLOW.zh-CN.md)
+
+> Status: scientific caliber frozen (2026-12-08 caliber), implementation complete
+> (2026-12-09); the interface contract is defined in [CONTRACTS.md](CONTRACTS.md).
+> This document describes the **pipeline, decision logic and trade-offs**;
+> function signatures, filenames, manifest fields and the CLI are governed by
+> `CONTRACTS.md`, and this document does not restate the frozen details.
 >
-> **数值口径声明**：本文出现的所有实测数字都来自原 RPH V5-L4 的标定跑（2026-12-05 至
-> 2026-12-08，本机 GTX 1070 Ti + 20 物理核），**不是本项目产出**，也**不是普适保证**。
-> 它们的作用是证明设计选择有据可依；换机器、换数据分布后必须按 `docs/CALIBRATION.md`
-> 的方法重测。本项目自己的首轮标定尚未完成（见 §9）；首个端到端 smoke 只验证链路。
+> **Numerical-caliber statement**: every measured number in this document comes
+> from the original RPH V5-L4 calibration runs (2026-12-05 to 2026-12-08, on the
+> reference machine: GTX 1070 Ti + 20 physical cores). **They are not produced
+> by this project**, and they are **not universal guarantees**. Their purpose is
+> to show that the design choices are evidence-based; after changing machines or
+> data distributions, re-measure using the method in
+> [CALIBRATION.md](CALIBRATION.md). This project's own first calibration round
+> has not been completed (see §9); the first end-to-end smoke only validated the
+> pipeline.
 >
-> 实现状态：完成。离线测试套件与真实 GPU/xTB/ORCA smoke 均通过（见 §9）；本文只冻结
-> 科学口径。
+> Implementation status: complete. The offline test suite and the real
+> GPU/xTB/ORCA smoke both pass (see §9); this document freezes only the
+> scientific caliber.
 
 ---
 
-## 1 目标、范围与非目标
+## 1 Goals, scope and non-goals
 
-### 1.1 目标
+### 1.1 Goals
 
-给定一个指定绝对构型（含 E/Z）的分子，产出一个**按自由能排序的构象系综**：
+Given a molecule with a fully specified absolute configuration (including E/Z),
+produce a **free-energy-sorted conformer ensemble**:
 
-- 每个构象都有 `G = E_HF3c + G_RRHO`（298.15 K、气相）；
-- 系综里所有帧的方法栈完全一致，能量可直接比较、可做 Boltzmann 加权；
-- 产物包含可复算的 manifest、逐帧立体判决与逐步可复用的中间文件；
-- 既可以批量跑（`molecules.yaml`），也可以单分子跑（`--smiles`）；
-- 失败时给出稳定失败码，而不是一个"看起来完成"的低质量系综。
+- every conformer carries `G = E_HF3c + G_RRHO` (298.15 K, gas phase);
+- every frame in the ensemble uses exactly the same method stack, so the
+  energies are directly comparable and usable for Boltzmann weighting;
+- the artifacts include a reproducible manifest, per-frame stereo decisions and
+  stage-by-stage reusable intermediate files;
+- both batch runs (`molecules.yaml`) and single-molecule runs (`--smiles`) are
+  supported;
+- failures return stable failure codes instead of a low-quality ensemble that
+  looks complete.
 
-### 1.2 范围
+### 1.2 Scope
 
-- 单片段中性/带电有机小分子（`natoms < 100`，严格小于）；
-- 元素限定在 AvgFlow 35 元素白名单内；
-- 立体化学必须在输入 SMILES 中**显式指定**（未指定的手性中心或 E/Z 直接失败）；
-- 允许含 N 的普通胺/酰胺，但**已定义的 N 立体中心**在预检阶段拒绝；
-- 生成用 AvgFlow 64M（GPU），精修用 xTB GFN2，电子能用 ORCA HF-3c，熵项用 xTB mRRHO；
-- 每个分子一个独立输出目录，互不共享中间状态。
+- single-fragment neutral or charged organic small molecules (`natoms < 100`,
+  strictly less);
+- elements restricted to the AvgFlow 35-element whitelist;
+- stereochemistry must be **explicitly specified** in the input SMILES
+  (unspecified stereocentres or E/Z fail immediately);
+- ordinary N-containing amines/amides are allowed, but a **defined N
+  stereocentre** is rejected at preflight;
+- generation uses AvgFlow 64M (GPU), refinement uses xTB GFN2, electronic
+  energies use ORCA HF-3c, and the entropy term uses xTB mRRHO;
+- one independent output directory per molecule, with no shared intermediate
+  state.
 
-### 1.3 非目标（明确不做）
+### 1.3 Non-goals (explicitly out of scope)
 
-| 不做的事 | 原因 / 现状 |
+| Not done | Reason / current state |
 |---|---|
-| 回退到 CREST 或其他生成引擎 | 生成引擎是硬依赖；缺失即失败，不静默降级 |
-| DFT 几何优化或 DFT 电子能 | 方法栈固定为 GFN2 + HF-3c；更高精度不在范围内 |
-| 显式溶剂 / 溶剂化自由能 | 固定气相（`solvent: ""`）；ALPB 仅作为引擎参数保留 |
-| 质子化态枚举、互变异构枚举 | 输入 SMILES 即目标化学形态；不做形态搜索 |
-| 未指定立体化学的自动枚举 | 预检失败，要求调用方写清楚目标构型 |
-| N 立体中心 / 多片段 / ≥100 原子 | 预检直接拒绝，不进入 GPU |
-| 反应路径、TS、IRC | 只做构象系综；`reaction_center_bonds` 只用于几何命中统计 |
-| 多分子复合物 / 团簇 | 只支持单片段 |
-| 下游特征提取、训练、报表 | 本项目到 `conformers.xyz` / `best_conformer.xyz` 为止 |
+| Fallback to CREST or another generation engine | The generation engine is a hard dependency; missing means failure, never silent degradation |
+| DFT geometry optimisation or DFT electronic energies | The method stack is fixed to GFN2 + HF-3c; higher accuracy is out of scope |
+| Explicit solvent / solvation free energy | Fixed gas phase (`solvent: ""`); ALPB is kept only as an engine parameter |
+| Protonation-state or tautomer enumeration | The input SMILES is the target chemical form; no form search |
+| Automatic enumeration of unspecified stereochemistry | Preflight fails; the caller must state the target configuration |
+| N stereocentres / multiple fragments / ≥100 atoms | Rejected at preflight; never reaches the GPU |
+| Reaction paths, TS, IRC | Only conformer ensembles; `reaction_center_bonds` is used only for geometry hit statistics |
+| Multi-molecule complexes / clusters | Only single fragments are supported |
+| Downstream feature extraction, training, reporting | This project stops at `conformers.xyz` / `best_conformer.xyz` |
 
-> 一句话：**替换的是"构象搜索"，不是"能量"**。生成模型只给几何，能量与排序由
-> xTB/ORCA 层负责，二者不能互相替代（证据见 §3.1）。
+> In one sentence: **what is replaced is "conformer search", not "energy
+> evaluation"**. The generative model provides geometries only; energies and
+> ranking are handled by the xTB/ORCA layer, and the two are not
+> interchangeable (evidence in §3.1).
 
 ---
 
-## 2 两阶段流水线
+## 2 Two-stage pipeline
 
-### 2.1 总览
+### 2.1 Overview
 
 ```text
-┌───────────────────────── Stage A：GPU 生成（每分子一次）─────────────────────────┐
-│                                                                                  │
-│  [A0] preflight（硬门禁，无 GPU 也可跑）                                          │
-│        SMILES 可解析 / 单片段 / AddHs 后 natoms < 100 / 35 元素白名单             │
-│        立体目标可提取（显式手性 + E/Z；已定义 N 中心 → 失败）                     │
-│        AvgFlow repo / python / checkpoint / generation config 存在且可哈希        │
-│          └─ 任一失败 → 该分子 failed，不生成、不回退                              │
-│                                                                                  │
-│  [A1] 自适应生成（AvgFlow 64M，Euler 100 步，uniform schedule）                  │
-│        round 0：2048 raw ─┐                                                      │
-│        round 1：2048 raw  ├─ 每轮结束立即做立体门（逐帧判目标中心 + E/Z）         │
-│        ……                 ┘  合法帧数 ≥ target_accepted(256) → 停轮              │
-│        raw 累计到 max_raw_conformers(16384) 仍 < 256 → failed(low_stereo_yield)  │
-│                                                                                  │
-│  [A2] 立体门与镜像救援（GPU 阶段内完成）                                          │
-│        逐帧：AssignStereochemistryFrom3D → AssignStereochemistry(cleanIt, force)  │
-│        不匹配 → 尝试整体镜像 x→−x 后再判；通过则**写镜像后的坐标**               │
-│        局部反转不可救援 → 丢弃                                                    │
-│                                                                                  │
-│  [A3] 产物：raw.xyz（审计）/ accepted.xyz（下游唯一输入）/ stereo.jsonl / manifest │
-│        generation_manifest.json 是完成提交点（complete + 哈希 + 帧数）            │
-└──────────────────────────────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────────────────────┐
+│                    Stage A: GPU generation (once per molecule)                     │
+│                                                                                    │
+│ [A0] preflight (hard gates; runs without a GPU)                                    │
+│       SMILES ok / single fragment / natoms < 100 after AddHs / 35 elements         │
+│       stereo targets extractable (explicit chirality + E/Z; N centre -> fail)      │
+│       AvgFlow repo / python / checkpoint / generation config exist and hash        │
+│         +- any failure -> molecule failed, no generation, no fallback              │
+│                                                                                    │
+│ [A1] adaptive generation (AvgFlow 64M, Euler 100 steps, uniform schedule)          │
+│       round 0: 2048 raw -+                                                         │
+│       round 1: 2048 raw  +- stereo gate after every round                          │
+│       ...                 |  (per-frame target centres + E/Z)                      │
+│                           +  accepted >= target_accepted(256) -> stop              │
+│       raw reaches max_raw_conformers(16384) with < 256 accepted ->                 │
+│         failed(low_stereo_yield)                                                   │
+│                                                                                    │
+│ [A2] stereo gate and global-mirror rescue (inside the GPU stage)                   │
+│       per frame: AssignStereochemistryFrom3D ->                                    │
+│         AssignStereochemistry(cleanIt=True, force=True)                            │
+│       mismatch -> try global mirror x->-x and re-evaluate; if accepted,            │
+│         **write the mirrored coordinates**                                         │
+│       local inversion cannot be rescued -> discard                                 │
+│                                                                                    │
+│ [A3] artifacts: raw.xyz (audit) / accepted.xyz (only downstream input) /           │
+│       stereo.jsonl / generation_manifest.json (completion marker: complete +       │
+│       hashes + frame count)                                                        │
+└────────────────────────────────────────────────────────────────────────────────────┘
                                    │ accepted.xyz + generation_manifest.json
                                    ▼
-┌───────────────────────── Stage B：CPU 精修（每分子一次）─────────────────────────┐
-│                                                                                  │
-│  [B0] 输入复检：accepted 帧数 / 符号表 / sha256 与上游 manifest 一致              │
-│        只做一致性校验，不重跑 raw 立体门                                          │
-│                                                                                  │
-│  [B1] GFN2-xTB 几何优化（normal，逐帧独立目录，失败 --cycles 500 重试一次）       │
-│        失败率 > max_failure_fraction(5%) → failed(relaxation_failed)              │
-│                                                                                  │
-│  [B2] post-opt 立体复检（无条件，不做镜像救援）                                    │
-│        不匹配帧丢弃；pass_rate < 0.95 → failed；0.95–0.99 → warning               │
-│                                                                                  │
-│  [B3] 对称性感知去重（重原子 GetBestRMS < 0.5 Å，能量升序贪心）                   │
-│        输出唯一盆地列表与每个盆地的代表构象                                       │
-│                                                                                  │
-│  [B4] 6 kcal 电子候选窗（先作用于唯一盆地，再按 1000 截断）                       │
-│        保留 < min_retained(20) → failed(insufficient_candidates)                  │
-│                                                                                  │
-│  [B5] 热化学池选择：默认 GFN2 电子最低 100 帧（top100）                           │
-│        目标几何命中数 n_hit < 5 → 升级为 all（≤ max_pool=1000）                   │
-│        HF-3c 单点（ORCA）+ mRRHO（xTB GFN2 --bhess --enso）                       │
-│        G = E_HF3c + G_RRHO → 相对 ΔG、Boltzmann 布居、G_conf                      │
-│                                                                                  │
-│  [B6] 最终系综：只保留成功算出 G 的帧，按 G 升序                                   │
-│        conformers.xyz（注释首 token = G_total hartree）/ conformers.energies      │
-│        best_conformer.xyz = G-min                                                │
-│                                                                                  │
-│  [B7] 硬断言：帧数 == n_conformers == conformers.energies 行数；100% 目标立体     │
-└──────────────────────────────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────────────────────┐
+│                    Stage B: CPU refinement (once per molecule)                     │
+│                                                                                    │
+│ [B0] input re-check: accepted frame count / symbol table / sha256 agree with       │
+│       the upstream manifest; consistency only, the raw stereo gate is not re-run   │
+│                                                                                    │
+│ [B1] GFN2-xTB geometry optimisation (normal, per-frame directory, retry once       │
+│       with --cycles 500)                                                           │
+│       failure fraction > max_failure_fraction(5%) -> failed(relaxation_failed)     │
+│                                                                                    │
+│ [B2] post-opt stereo re-check (unconditional, no mirror rescue)                    │
+│       discard mismatches; pass_rate < 0.95 -> failed; 0.95-0.99 -> warning         │
+│                                                                                    │
+│ [B3] symmetry-aware de-duplication (heavy-atom GetBestRMS < 0.5 A,                 │
+│       energy-ascending greedy)                                                     │
+│       output the unique-basin list and one representative per basin                │
+│                                                                                    │
+│ [B4] 6 kcal electronic candidate window (applied to unique basins, then            │
+│       capped at 1000)                                                              │
+│       retained < min_retained(20) -> failed(insufficient_candidates)               │
+│                                                                                    │
+│ [B5] thermochemistry pool selection: default 100 lowest GFN2 electronic            │
+│       frames (top100)                                                              │
+│       geometry hit count n_hit < 5 -> escalate to all (<= max_pool=1000)           │
+│       HF-3c single point (ORCA) + mRRHO (xTB GFN2 --bhess --enso)                  │
+│       G = E_HF3c + G_RRHO -> relative dG, Boltzmann populations, G_conf            │
+│                                                                                    │
+│ [B6] final ensemble: only frames with a complete G, sorted by G ascending          │
+│       conformers.xyz (first comment token = G_total hartree) / energies            │
+│       best_conformer.xyz = G-min                                                   │
+│                                                                                    │
+│ [B7] hard assertion: frame count == n_conformers == conformers.energies rows;      │
+│       100% target stereochemistry                                                  │
+└────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-### 2.2 为什么拆成两个阶段
+### 2.2 Why two stages
 
-- **资源模型不同**：GPU 阶段只做生成（一张卡、一个进程）；CPU 阶段只做 xTB/ORCA。
-  两者可以分别调度、分别计费，也避免 CPU 满载时 GPU 空转。
-- **重算边界不同**：重新生成（换 checkpoint、换目标产率）只需要重跑 A；换电子能/
-  熵项口径只需要重跑 B 阶段的热化学层；GFN2 几何（`opt/`）是最贵的中间产物，重算
-  热化学时可以复用。
-- **失败隔离**：GPU 缺失、OOM、低产率在 A 阶段就失败，不会让 CPU 排队几小时才发现
-  输入不合法；B 阶段失败也不会污染 A 的 `accepted.xyz`。
-- **接口干净**：两个阶段之间只有 `accepted.xyz` + `generation_manifest.json` 两个
-  交换文件，便于人工审计与断点重跑。
+- **Different resource models**: the GPU stage only generates (one card, one
+  process); the CPU stage only runs xTB/ORCA. The two can be scheduled and
+  billed separately, and the GPU does not sit idle while the CPU is saturated.
+- **Different recompute boundaries**: regenerating (changing the checkpoint or
+  the target yield) only requires rerunning A; changing the electronic-energy
+  or entropy caliber only requires rerunning the thermochemistry layer of B;
+  GFN2 geometries (`opt/`) are the most expensive intermediate product and can
+  be reused when recomputing thermochemistry.
+- **Failure isolation**: a missing GPU, OOM or low yield fails in stage A
+  instead of letting the CPU queue for hours before discovering invalid input;
+  a stage-B failure does not corrupt A's `accepted.xyz`.
+- **Clean interface**: the two stages exchange only `accepted.xyz` +
+  `generation_manifest.json`, which makes manual auditing and resumable reruns
+  straightforward.
 
-### 2.3 阶段职责表
+### 2.3 Stage responsibilities
 
-典型耗时按 68 原子、20 物理核、20 并发的标定锚点（设计表）给出；小分子明显更快，
-真实锚点见 §6。
+Typical timings are given for the 68-atom, 20-physical-core, 20-concurrent
+calibration anchors (design table); small molecules are noticeably faster, and
+the real anchors are in §6.
 
-| 阶段 | 输入 | 输出 | 失败策略 | 典型耗时（68 原子） |
+| Stage | Input | Output | Failure policy | Typical cost (68 atoms) |
 |---|---|---|---|---|
-| A0 preflight | 分子规格 + 配置 | 符号表、checkpoint sha256、`PreflightReport` | 任一硬门禁失败 → `failed`，不生成 | < 10 s（不含首次 JAX 初始化） |
-| A1 生成 | mapped SMILES、seed、轮大小 | 逐轮 `round_XXXX/raw.xyz` + 轮 manifest | OOM 降 batch（64→32→16）；畸形帧丢弃并计数；整轮失败重试 | 2048 raw ≈ 10–11 min |
-| A2 立体门 + 镜像救援 | raw 帧 + 目标立体集合 | `accepted.xyz`（含镜像坐标）、`stereo.jsonl` | 不可救援帧丢弃；accepted < 256 → `failed` | 4096 帧 ≈ 10–30 s |
-| A3 完成提交 | 全部 A 产物 | `generation_manifest.json`（complete + 哈希） | 缺文件/hash 不符 → 不写 complete | 秒级 |
-| B0 输入复检 | accepted + 上游 manifest | 校验结果、`generator` evidence | 帧数/符号/hash 不符 → `failed` | 秒级 |
-| B1 GFN2 opt | accepted 帧（逐帧独立目录） | `opt/conf_XXXX/xtbopt.xyz`、`energies.jsonl` | 单帧重试 1 次；失败率 > 5% → `relaxation_failed` | 256 帧 ≈ 4 min（20 并发） |
-| B2 post-opt 复检 | 优化后坐标 | post-opt 判决、`post_opt_pass_rate` | < 0.95 → `post_opt_stereo_failure`；< 0.99 警告 | 秒级 |
-| B3 去重 | 优化构象 | `basins.json`、唯一盆地列表 | 不单独失败（无盆地才失败） | 1–3 min |
-| B4 6 kcal 窗 | 唯一盆地 | `candidates.xyz`、`candidates.energies` | 保留 < 20 → `insufficient_candidates` | 秒级 |
-| B5 热化学 | 6 kcal 候选（top100 或 all） | `thermo.json`、热化学逐帧记录 | 见 §5；部分失败 → `thermo_status=incomplete` | top100 ≈ 20 min；all ≈ 1.5–2 h |
-| B6 最终系综 | 成功 G 帧 | `conformers.xyz`、`conformers.energies`、`best_conformer.xyz` | 成功 G 帧 < 20 → `failed` | 秒级 |
-| B7 硬断言 | 最终文件 | 校验通过或失败 | 帧数/立体不一致 → `final_stereo_violation` | 秒级 |
+| A0 preflight | molecule spec + config | symbol table, checkpoint sha256, `PreflightReport` | any hard-gate failure → `failed`, no generation | < 10 s (excluding first JAX initialisation) |
+| A1 generation | mapped SMILES, seed, round size | per-round `round_XXXX/raw.xyz` + round manifest | OOM lowers batch (64→32→16); malformed frames discarded and counted; whole-round failure retried | 2048 raw ≈ 10–11 min |
+| A2 stereo gate + global-mirror rescue | raw frames + target stereo set | `accepted.xyz` (with mirrored coordinates), `stereo.jsonl` | unrescuable frames discarded; accepted < 256 → `failed` | 4096 frames ≈ 10–30 s |
+| A3 completion commit | all A artifacts | `generation_manifest.json` (complete + hashes) | missing file/hash mismatch → no `complete` | seconds |
+| B0 input re-check | accepted + upstream manifest | validation result, `generator` evidence | frame count/symbols/hash mismatch → `failed` | seconds |
+| B1 GFN2 opt | accepted frames (per-frame directory) | `opt/conf_XXXX/xtbopt.xyz`, `energies.jsonl` | one retry per frame; failure rate > 5% → `relaxation_failed` | 256 frames ≈ 4 min (20 concurrent) |
+| B2 post-opt re-check | optimised coordinates | post-opt decisions, `post_opt_pass_rate` | < 0.95 → `post_opt_stereo_failure`; < 0.99 warning | seconds |
+| B3 dedup | optimised conformers | `basins.json`, unique-basin list | not a separate failure (only no basins fails) | 1–3 min |
+| B4 6 kcal window | unique basins | `candidates.xyz`, `candidates.energies` | retained < 20 → `insufficient_candidates` | seconds |
+| B5 thermochemistry | 6 kcal candidates (top100 or all) | `thermo.json`, per-frame thermochemistry records | see §5; partial failure → `thermo_status=incomplete` | top100 ≈ 20 min; all ≈ 1.5–2 h |
+| B6 final ensemble | successful G frames | `conformers.xyz`, `conformers.energies`, `best_conformer.xyz` | successful G frames < 20 → `failed` | seconds |
+| B7 hard assertion | final files | pass or fail | frame-count/stereo mismatch → `final_stereo_violation` | seconds |
 
 ---
 
-## 3 关键设计决策
+## 3 Key design decisions
 
-### 3.1 为什么必须做 GFN2 几何优化
+### 3.1 Why GFN2 geometry optimisation is mandatory
 
-AvgFlow 输出的是**几何**，没有能量；局部几何可信，但键长/环 puckering 未经松弛。
-把单点能当排序依据会系统性错杀。标定证据（`row_034_1`，68 原子，200 构象）：
+AvgFlow outputs **geometries**, not energies; local geometry is reliable, but
+bond lengths and ring puckering are not relaxed. Ranking by single-point
+energies systematically rejects the wrong conformers. Calibration evidence
+(`row_034_1`, 68 atoms, 200 conformers):
 
-| 方案 | 与 GFN2 opt 的秩相关 | 能量偏差 | 结论 |
+| Approach | Rank correlation with GFN2 opt | Energy deviation | Conclusion |
 |---|---:|---|---|
-| GFN2 单点（不优化） | Spearman **0.566** | SP 跨度 12.5 kcal、opt 跨度 7.35 kcal | 不能排序 |
-| `SP ≤ min+3` 预筛 | — | 真低能（opt ≤3 kcal）98 个只召回 41 个（**42%**） | 不能预筛 |
-| `SP ≤ min+10` 预筛 | — | 保留 96% 构象 | 省不了工作量 |
-| GFNFF opt + GFN2 SP | **0.680** | 相对能偏差均值 **1.11 kcal**，仅 32% 在 0.5 kcal 内 | 不能排序 |
-| GFNFF 预优化 + GFN2 opt | 0.772 | 中位 13.8 s vs 18.1 s；**44% 构象落到不同盆地**（几何差 > 0.5 Å） | 不能替代 |
-| MMFF 预优化 + GFN2 opt | — | 时间不变；**40% 换盆地**，\|ΔE\| 均值 1.32 kcal | 不能预筛 |
-| GFN2 `--opt loose` | — | 快 2.2×；\|ΔE\| 均值 **0.88 kcal**、最大 3.5 kcal | 不能作为最终能量 |
-| 直接 GFN2 `normal` opt | 1.0 | 基准 | **采用** |
+| GFN2 single point (no optimisation) | Spearman **0.566** | SP span 12.5 kcal, opt span 7.35 kcal | cannot rank |
+| `SP ≤ min+3` preselect | — | only 41 of 98 true low-energy (opt ≤3 kcal) frames recovered (**42%**) | cannot preselect |
+| `SP ≤ min+10` preselect | — | keeps 96% of conformers | saves no work |
+| GFNFF opt + GFN2 SP | **0.680** | mean relative-energy deviation **1.11 kcal**, only 32% within 0.5 kcal | cannot rank |
+| GFNFF pre-optimisation + GFN2 opt | 0.772 | median 13.8 s vs 18.1 s; **44% of conformers land in a different basin** (geometry difference > 0.5 Å) | cannot replace |
+| MMFF pre-optimisation + GFN2 opt | — | time unchanged; **40% change basin**, mean \|ΔE\| 1.32 kcal | cannot preselect |
+| GFN2 `--opt loose` | — | 2.2× faster; mean \|ΔE\| **0.88 kcal**, max 3.5 kcal | cannot be the final energy |
+| Direct GFN2 `normal` opt | 1.0 | baseline | **adopted** |
 
-补充事实：
+Additional facts:
 
-- 原始构象两两重原子 RMSD 最近邻最小 0.62 Å、中位 1.86 Å —— **没有近重复可先聚类**，
-  "先聚类再精修"省不了 opt。
-- 并发扩展：同一批次 20 workers 25.6 s vs 40 workers 28.5 s（0.90×），20 路是本机拐点；
-  成本按**负载中位** 18.25 s/构象（p90 33 s）计，不用 4 帧顺序跑的 9.15 s 空载值。
-- 47 原子的 `row_039_1` 空载中位 3.98 s，30 并发 6.0 s；精修成本随原子数近似线性。
+- The nearest-neighbour heavy-atom RMSD between raw conformers is 0.62 Å
+  (minimum) and 1.86 Å (median) — **there are no near-duplicates to cluster
+  first**; "cluster then refine" does not save the opt.
+- Concurrency scaling: the same batch takes 25.6 s with 20 workers vs 28.5 s
+  with 40 workers (0.90×); 20-way is the knee on this machine. Cost is taken
+  from the **loaded median** of 18.25 s/conformer (p90 33 s), not the 9.15 s
+  idle value from running 4 frames sequentially.
+- The 47-atom `row_039_1` has an idle median of 3.98 s and 6.0 s at 30-way
+  concurrency; refinement cost scales roughly linearly with atom count.
 
-**结论**：对（几乎）全部 accepted 帧做 GFN2 opt 是硬要求；省成本只能减 N（目标 256），
-不能换成 SP、GFNFF 或 loose。GFN1 是否更接近 GFN2 未经标定，不能默认采用。
+**Conclusion**: running GFN2 opt on (almost) every accepted frame is a hard
+requirement; the only way to cut cost is to reduce N (target 256), not to
+substitute SP, GFNFF or loose. Whether GFN1 is closer to GFN2 has not been
+calibrated and must not be assumed.
 
-### 3.2 立体化学盲区与镜像救援
+### 3.2 Stereochemical blindness and global-mirror rescue
 
-AvgFlow 64M 对绝对构型和 E/Z **是盲的**：源码里 `chiral_tag` 被计算但没有拼进原子
-特征，键特征只编码键级，模型从入口就看不到构型。因此生成结果必然混入错误立体异构体。
+AvgFlow 64M is **blind** to absolute configuration and E/Z: in the source,
+`chiral_tag` is computed but never concatenated into the atom features, and the
+bond features encode bond order only, so the model cannot see the configuration
+from its input. Generation therefore inevitably mixes in wrong stereoisomers.
 
-标定证据（每物种抽 256 帧；手性体积判据，与 CIP 无关）：
+Calibration evidence (256 frames sampled per species; chirality-volume criterion,
+independent of CIP):
 
-| 物种 | 手性中心 | 全对 | 整体镜像（可救援） | 局部反转（不可救援） | 救援后有效产率 |
+| Species | Stereocentres | Fully correct | Global mirror (rescuable) | Local inversion (not rescuable) | Effective yield after rescue |
 |---|---:|---:|---:|---:|---:|
 | `034_1` | 1 | 126 | 130 | 0 | 100% |
 | `003_1` | 1 | 123 | 133 | 0 | 100% |
-| `052_1` | 2 | 99 | 104 | 53（21%） | 79% |
-| `039_1` | 3 + 1 E/Z | 52 | 62 | 286 | 手性 28.5%，叠加 E/Z 后 ≈19% |
+| `052_1` | 2 | 99 | 104 | 53 (21%) | 79% |
+| `039_1` | 3 + 1 E/Z | 52 | 62 | 286 | chirality 28.5%, ≈19% after E/Z |
 
-E/Z 与目标的一致率也只在 50–64% 之间（`003_1` 163/256、`006_1` 128/256、`032_1` 129/256）。
-真实 5 中心产物 `sp_row_036_product` 的 raw 产率实测 **2.78%**（10240 raw → 285 合法）。
+E/Z agreement with the target is also only 50–64% (`003_1` 163/256, `006_1`
+128/256, `032_1` 129/256). The real 5-centre product `sp_row_036_product` has a
+measured raw yield of **2.78%** (10240 raw → 285 valid).
 
-工作流的规定动作：
+Required actions in the workflow:
 
-1. **逐帧过滤**：`AssignStereochemistryFrom3D` 之后用
-   `AssignStereochemistry(cleanIt=True, force=True)` 清掉 Si(Ph)₂、tBu 这类假中心，
-   只比较目标中心与 E/Z；E/Z 必须用同一套标签，不能混用其他枚举接口。
-2. **整体镜像救援**：不匹配时先试 `x → −x` 再判；通过则把**镜像后的坐标**写进
-   `accepted.xyz`，并记录 `mirrored=true` 与坐标哈希。只记标记不换坐标视为实现缺陷。
-3. **局部反转不救**：`052_1` 的局部反转无法用整体镜像修复，直接丢弃。
-4. **opt 后无条件复检**：用同一过滤器重新判 GFN2 优化后的几何，不做镜像救援；
-   `pass_rate < 0.95` → 失败，0.95–0.99 → 警告；最终 `conformers.xyz` 要求 100% 目标
-   立体。标定证据：`034_1` 200/200、`039_1` 400/400 帧分类一致，但 E/Z 有 1/400 帧
-   在优化后翻转；`039_1` 全体 400 帧的最低能结构是一个**双中心翻转的非对映体**
-   （原始记录 -1.876 kcal；而正确立体的最低能只比 CREST 高 0.008 kcal）。
-   **只要 1 帧假阳性进入 top100，`best` 就会被错误非对映体劫持**，所以复检不能抽查。
-5. **预检失败而不是静默放过**：未指定手性/E-Z → 预检失败；已定义 N 立体中心 →
-   预检失败（过滤器排除 N 是基于"N 快速翻转"的假设，不是模型能力）。
+1. **Per-frame filtering**: after `AssignStereochemistryFrom3D`, use
+   `AssignStereochemistry(cleanIt=True, force=True)` to clear fake centres such
+   as Si(Ph)₂ and tBu, and compare only the target centres and E/Z; E/Z must use
+   the same label set and must not mix in other enumeration interfaces.
+2. **Global-mirror rescue**: on mismatch, first try `x → −x` and re-evaluate;
+   if it passes, write the **mirrored coordinates** into `accepted.xyz` and
+   record `mirrored=true` plus the coordinate hash. Recording a flag without
+   swapping the coordinates is an implementation defect.
+3. **Local inversion is not rescued**: the local inversion in `052_1` cannot be
+   fixed by a global mirror and is discarded.
+4. **Unconditional post-opt re-check**: re-evaluate GFN2-optimised geometries
+   with the same filter, without mirror rescue; `pass_rate < 0.95` → failure,
+   0.95–0.99 → warning; the final `conformers.xyz` must be 100% target
+   stereochemistry. Calibration evidence: `034_1` 200/200 and `039_1` 400/400
+   frames classify identically, but 1/400 E/Z frame flips after optimisation;
+   the lowest-energy structure among all 400 `039_1` frames is a **diastereomer
+   with two centres inverted** (raw record −1.876 kcal; the correct-stereo
+   minimum is only 0.008 kcal above CREST). **A single false positive entering
+   the top100 would hijack `best` with the wrong diastereomer**, so the re-check
+   cannot be a spot check.
+5. **Fail at preflight instead of silently passing**: unspecified chirality/E-Z
+   → preflight failure; defined N stereocentre → preflight failure (excluding N
+   in the filter is based on the assumption that N inverts rapidly, not on a
+   model capability).
 
-**产率是物种属性，不是可调参数**：中心越多、环系越复杂产率越低。纯替换下不靠
-"多生成一点"救场，而是靠自适应轮次补到 256；到 16384 上限仍不足就诚实失败。
+**Yield is a property of the species, not a tuning knob**: more centres and more
+complex ring systems lower the yield. Under pure replacement, the workflow does
+not rely on "generating a bit more" to rescue the run; it relies on adaptive
+rounds to reach 256 and fails honestly if the 16384 cap is still insufficient.
 
-### 3.3 对称性感知重原子 0.5 Å 去重
+### 3.3 Symmetry-aware heavy-atom 0.5 Å de-duplication
 
-**做什么**：把"又收敛回同一个能量盆地"的构象合并成一个代表，只留能量最低的那个。
-它去的是重复，不是多样性；低能盆地不会因为 dedup 被删掉。
+**What it does**: merge conformers that "converged back to the same energy
+basin" into one representative, keeping the lowest-energy member. It removes
+duplicates, not diversity; low-energy basins are never deleted by dedup.
 
-**为什么必须做**：AvgFlow 生成上千个起点，GFN2 opt 后大量收敛到同一极小。标定证据：
-`034_1` 的 600 个优化构象只对应 **430 个不同盆地**（0.5 Å 判据），`039_1` 的 400 个
-对应 **307 个**。不去重会让能量均值、命中率、布居统计被"同一盆地的不同起点"灌水。
+**Why it is mandatory**: AvgFlow generates thousands of starting points, and
+after GFN2 opt many of them converge to the same minimum. Calibration evidence:
+600 optimised `034_1` conformers correspond to only **430 distinct basins**
+(0.5 Å criterion), and 400 `039_1` conformers to **307**. Without dedup, energy
+means, hit rates and population statistics are inflated by "different starting
+points in the same basin".
 
-**算法**：按能量升序贪心；每个构象与所有已保留代表比较，全部 ≥ 0.5 Å 才新建盆地。
+**Algorithm**: energy-ascending greedy; each conformer is compared with all
+representatives kept so far, and a new basin is created only when it is ≥ 0.5 Å
+from all of them.
 
 ```text
-# 1) 先发现全部盆地（能量升序，每个盆地保留最低成员）
+# 1) discover every basin first (energy ascending, keep the lowest member)
 basins = []
 for conf in sorted(conformers, key=energy):
     if all(rmsd(conf, rep) >= 0.5 Å for rep in basin_reps):
         basins.append(conf)
-# 2) 6 kcal 窗作用在唯一盆地上
+# 2) the 6 kcal window applies to the unique basins
 retained = [b for b in basins if E(b) - E_min <= 6.0]
-# 3) 最后才按 max_retained(1000) 截断
+# 3) only then truncate to max_retained(1000)
 retained = retained[:1000]
 ```
 
-**"对称性感知"的含义**：同一个构象，苯环翻转 180°、tBu 的甲基互换、Si 上两个相同
-苯基互换时，原子编号不同但化学上是同一盆地。普通 Kabsch 会算成 0.6–0.9 Å；
-RDKit `GetBestRMS` 枚举分子图的对称置换取最小 RMSD，这些情况会判成 ~0 Å。
-不做对称性感知会让去重严重失效（基准里曾把覆盖度低估约 3 倍）。
+**What "symmetry-aware" means**: for the same conformer, a phenyl ring flipped
+by 180°, tBu methyls swapped, or two identical phenyls on Si exchanged give
+different atom numbering but the same chemical basin. A plain Kabsch alignment
+would report 0.6–0.9 Å; RDKit `GetBestRMS` enumerates the graph's symmetry
+permutations and takes the minimum RMSD, so these cases come out at ~0 Å.
+Without symmetry awareness, dedup fails badly (the benchmark once underestimated
+coverage by about 3×).
 
-**只看重原子**：H 的旋转（甲基、tBu）不构成新盆地。
+**Heavy atoms only**: H rotations (methyl, tBu) do not constitute a new basin.
 
-**为什么在 opt 之后做**：raw 帧之间没有近重复（最近邻最小 0.62 Å、中位 1.86 Å），
-提前去重既省不了 xTB，又可能把"同一盆地的不同起点"误删。opt 之后才出现大量重复。
+**Why after opt**: raw frames have no near-duplicates (nearest neighbour 0.62 Å
+minimum, 1.86 Å median); deduplicating early saves no xTB time and may wrongly
+delete "different starting points in the same basin". Large-scale duplication
+only appears after opt.
 
-**效率**：不做预筛是 O(n²) 次精确对齐；工程上用重原子距离矩阵的 L∞/排序距离向量
-做安全预筛，只有通过预筛的才做精确 `GetBestRMS`。31 个重原子约 1 ms/对（含对称
-置换），两物种合计 323k 次精确对齐约 146 s。
+**Efficiency**: without a prefilter this is O(n²) exact alignments; in practice
+a heavy-atom distance-matrix L∞ / sorted-distance-vector prefilter acts as a
+safe screen, and only survivors get an exact `GetBestRMS`. 31 heavy atoms cost
+about 1 ms/pair (including symmetry permutations); two species needed 323k exact
+alignments in about 146 s.
 
-**边界**：0.5 Å 与 CREST/CREGEN 的盆地判据一致；1.0 Å 会把相邻盆地合并，0.25 Å 会
-把同一盆地的不同环 puckering 当成两个。去重不是能量窗、不是立体过滤、也不是
-"只留最好的 1000 个"（截断发生在窗口之后）。
+**Boundary**: 0.5 Å matches the CREST/CREGEN basin criterion; 1.0 Å merges
+adjacent basins, while 0.25 Å treats different ring puckering of the same basin
+as two. Dedup is not an energy window, not a stereo filter, and not "keep only
+the best 1000" (truncation happens after the window).
 
-### 3.4 6 kcal 电子候选窗
+### 3.4 The 6 kcal electronic candidate window
 
-- 窗作用在 **GFN2 优化后的电子能**上，且**先作用于唯一盆地、再截断 1000**。
-  先截断再去重会把"低能但排在后面的盆地"误删。
-- 为什么是 6.0 kcal：这是进入昂贵热化学层的候选池上界；`row_039` 既有系综的
-  `preorganization_energy = 5.53 kcal`（11/999 命中）是现成边界案例，距 6 只差
-  0.47 kcal，因此 6.0 是"先量后定"的下限而非宽松值。注意 CENSO 的 6.0 是 CREST
-  搜索窗，与这里"优化后电子候选窗"不是同一层语义。
-- 窗内不足 `min_retained = 20` 个唯一盆地 → `insufficient_candidates`，不产出系综。
+- The window applies to **GFN2-optimised electronic energies**, and **to unique
+  basins first, then truncates to 1000**. Truncating before dedup would wrongly
+  drop low-energy basins that happen to be ranked later.
+- Why 6.0 kcal: this is the upper bound of the candidate pool entering the
+  expensive thermochemistry layer; the existing `row_039` ensemble's
+  `preorganization_energy = 5.53 kcal` (11/999 hits) is a ready-made boundary
+  case, only 0.47 kcal below 6, so 6.0 is the lower bound of "measure before
+  setting" rather than a loose value. Note that CENSO's 6.0 is a CREST search
+  window and is not the same semantic layer as the post-optimisation electronic
+  candidate window here.
+- Fewer than `min_retained = 20` unique basins inside the window →
+  `insufficient_candidates`, no ensemble produced.
 
-### 3.5 热化学层：top100 + hit-count guard
+### 3.5 Thermochemistry layer: top100 + hit-count guard
 
-**做法**：对 6 kcal 候选按 GFN2 电子能升序取前 100 帧（不足 100 取全部），逐帧做
+**What is done**: take the 100 lowest GFN2-electronic frames from the 6 kcal
+candidates (all of them if fewer than 100) and, per frame,
 
-1. HF-3c 单点（ORCA，气相，1 core/job，20 并发）；
-2. mRRHO（xTB `--gfn 2 --bhess normal --enso`，298.15 K，`sthr=50`，`imagthr=-100`）；
-3. `G = E_HF3c + G_RRHO`；相对 ΔG、Boltzmann 布居、`G_conf`。
+1. HF-3c single point (ORCA, gas phase, 1 core/job, 20 concurrent);
+2. mRRHO (xTB `--gfn 2 --bhess normal --enso`, 298.15 K, `sthr=50`,
+   `imagthr=-100`);
+3. `G = E_HF3c + G_RRHO`; relative ΔG, Boltzmann populations, `G_conf`.
 
-**hit-count guard**：若这 100 帧里满足目标几何规则（`reaction_center_bonds` 描述的
-成键距离/角度）的帧数 `n_hit < 5`，自动把池升级为 `all`（仍受 `max_pool=1000` 约束），
-并记 `thermo_scope_actual = "all_escalated"`。理由：`row_039` 的 999 帧里只有 11 个
-命中（1.1%），100 帧时"0 命中"的概率约 33%；不升级会让几何命中统计静默缺失。
-没有提供 `reaction_center_bonds` 时 `n_hit` 记为 `null`，guard 不触发。
+**hit-count guard**: if the number of frames in these 100 that satisfy the
+target geometry rule (bond distances/angles described by
+`reaction_center_bonds`) is `n_hit < 5`, the pool is automatically escalated to
+`all` (still bounded by `max_pool=1000`) and `thermo_scope_actual =
+"all_escalated"` is recorded. Rationale: only 11 of the 999 `row_039` frames hit
+(1.1%), so at 100 frames the probability of "0 hits" is about 33%; not
+escalating would silently lose the geometry-hit statistics. Without
+`reaction_center_bonds`, `n_hit` is recorded as `null` and the guard does not
+fire.
 
-**为什么最终系综只有 G**：`conformers.xyz` 只保留成功算出自由能的帧（默认 ≤100，
-升级 all 时 ≤1000），按 G 升序，注释首 token 写 `G_total`；6 kcal 内没进热化学池的
-帧直接丢弃。这样下游读到的每一帧都是**同一方法栈的自由能**，排序与 Boltzmann 权重
-才有意义；代价是系综帧数从"最多 1000 个电子能帧"降到约 100，下游特征分布会变，
-必须按新口径重新标定。`best_conformer.xyz` 取成功 G 帧的 G-min。
+**Why the final ensemble contains only G**: `conformers.xyz` keeps only frames
+whose free energy was computed successfully (≤100 by default, ≤1000 when
+escalated to all), sorted by G ascending, with `G_total` as the first comment
+token; frames inside the 6 kcal window that did not enter the thermochemistry
+pool are discarded. This way every frame read downstream is a **free energy from
+the same method stack**, so ranking and Boltzmann weights are meaningful. The
+cost is that the ensemble shrinks from "up to 1000 electronic-energy frames" to
+about 100, so downstream feature distributions change and must be recalibrated
+to the new caliber. `best_conformer.xyz` is the G-min of the successful G
+frames.
 
-**热化学失败语义**（见 §5）：
+**Thermochemistry failure semantics** (see §5):
 
-- 单帧失败（HF-3c 无能量 / mRRHO 无 `G(T)` / 有虚频）→ 排除该帧并记录；
-- 部分失败但成功帧 ≥ 20 → 只保留成功帧，`thermo_status = "incomplete"`；
-- 成功帧 < 20 → `failed`（`thermo_insufficient`），**绝不回退到电子能系综**；
-- `failure_policy: strict` 时任一失败即失败；默认 `defer` 与 CENSO-lite 一致。
+- a single-frame failure (HF-3c has no energy / mRRHO has no `G(T)` /
+  imaginary frequencies) → exclude that frame and record it;
+- partial failure but ≥ 20 successful frames → keep only successful frames and
+  set `thermo_status = "incomplete"`;
+- successful frames < 20 → `failed` (`thermo_insufficient`), **never fall back
+  to the electronic ensemble**;
+- with `failure_policy: strict`, any failure fails the molecule; the default
+  `defer` matches CENSO-lite.
 
-**top100 的边界**：`row_034_1` 的 150 构象标定显示，按 GFN2 电子能取的 top100 覆盖了
-自由能 Boltzmann 布居的 **99.5%**，布居 >1% 的构象 0 个在 top100 之外，最大电子排名
-为 25；自由能 top100 与电子 top100 重叠 88/100。但该样本只有 150 帧（生产是"约 640 个
-6 kcal 盆地取 100"），**不能直接外推**，所以默认 top100 + guard，并要求本项目首轮标定复核；
-不达标自动 escalated 到 all。
+**Boundary of top100**: the 150-conformer calibration of `row_034_1` showed
+that the electronic top100 covers **99.5%** of the free-energy Boltzmann
+population, zero conformers with population >1% fall outside the top100, the
+maximum electronic rank is 25, and the free-energy top100 overlaps the
+electronic top100 by 88/100. But that sample has only 150 frames (production is
+"take 100 out of about 640 6 kcal basins"), so it **cannot be extrapolated
+directly**; hence the default top100 + guard, with the project's first
+calibration round required to re-check it, and automatic escalation to all if it
+falls short.
 
-**HF-3c 不能省**：HF-3c 与 GFN2 电子能的秩相关为 0.848，mRRHO 的 `G(T)` 在 150 帧上
-跨度 3.38 kcal、总 G 跨度 8.73 kcal。只用 GFN2 选 best 会在 1 kcal 量级上排错，
-所以需要电子能单点 + 熵项两层。
+**HF-3c cannot be skipped**: the rank correlation between HF-3c and GFN2
+electronic energies is 0.848, and over those 150 frames the mRRHO `G(T)` spans
+3.38 kcal while total G spans 8.73 kcal. Selecting `best` with GFN2 alone
+misranks at the 1 kcal level, so two layers — electronic single point + entropy
+term — are required.
 
-### 3.6 原子序与哈希
+### 3.6 Atom order and hashing
 
-- 输出原子序固定为 `Chem.AddHs(Chem.MolFromSmiles(smiles))`：重原子按 SMILES 解析序，
-  H 追加在尾部；全流程零置换。用键长反证：4 物种 × 64 帧 × 全部化学键，平均偏差
-  0.023 Å、最大 0.287 Å（存在置换会立刻崩坏）。
-- 符号表逐位比对；不匹配即 `atom_order_mismatch`，绝不猜置换。
-- 所有 manifest/XYZ/energies 原子写（`.tmp` + `os.replace`），manifest 最后写，作为
-  阶段完成提交点。sha256 带 `sha256:` 前缀统一存储，比较前先剥离前缀。
+- The output atom order is fixed to
+  `Chem.AddHs(Chem.MolFromSmiles(smiles))`: heavy atoms in SMILES parse order,
+  H appended at the end; no permutation anywhere in the pipeline. Proof by bond
+  lengths: 4 species × 64 frames × all chemical bonds, mean deviation 0.023 Å,
+  maximum 0.287 Å (a permutation would break this immediately).
+- Symbol tables are compared element by element; a mismatch is
+  `atom_order_mismatch`, and permutations are never guessed.
+- All manifests/XYZ/energies are written atomically (`.tmp` + `os.replace`),
+  with the manifest written last as the stage-completion commit point. sha256
+  values are stored uniformly with a `sha256:` prefix; strip the prefix before
+  comparing.
 
 ---
 
-## 4 数据契约摘要
+## 4 Data-contract summary
 
-完整字段与文件名以 `docs/CONTRACTS.md` 为准；这里只列读者需要建立的心智模型。
+Full fields and filenames are defined in [CONTRACTS.md](CONTRACTS.md); what
+follows is only the mental model a reader needs.
 
-| 文件 | 角色 | 关键约束 |
+| File | Role | Key constraint |
 |---|---|---|
-| `00_generate/raw.xyz` | 全部生成帧（审计用） | 无能量；帧数 = manifest `n_frames`；≤ 16384 |
-| `00_generate/accepted.xyz` | 下游唯一生成输入 | 只含目标立体；镜像帧坐标已翻转；帧数 = `n_accepted` |
-| `00_generate/stereo.jsonl` | 逐帧判决 | `ok/mirrored/n_centres/n_inverted/ez_ok/reason/coord_sha256` |
-| `00_generate/generation_manifest.json` | 完成提交点 | `complete=true` + raw/accepted 哈希 + 符号表 + 立体统计 |
-| `01_search/opt/conf_XXXX/` | GFN2 中间产物 | 每帧独立目录（`xtbopt.xyz` 文件名固定，不能共用） |
-| `01_search/energies.jsonl` | 逐帧 opt 结果 | `conf_id/status/energy_hartree/attempts/error` |
-| `01_search/basins.json` | 去重盆地 | `n_unique_basins` 与保留上限无关；含成员列表 |
-| `01_search/candidates.xyz` + `.energies` | 6 kcal 候选（内部） | 不代表最终系综；不对外声明为能量来源 |
-| `01_search/thermo.json` | 热化学聚合 | scope requested/actual、n_hit、n_valid、逐帧 G/布居、`status` |
-| `01_search/conformers.xyz` + `.energies` | 最终系综 | 只含成功 G 帧；按 G 升序；注释首 token = `G_total` |
-| `01_search/best_conformer.xyz` | G-min 几何 | 必须与最终系综同立体 |
-| `01_search/search_manifest.json` | 完成提交点 | 失败时保留已完成阶段文件与稳定失败码 |
+| `00_generate/raw.xyz` | all generated frames (audit) | no energies; frame count = manifest `n_frames`; ≤ 16384 |
+| `00_generate/accepted.xyz` | the only generation input downstream | target stereochemistry only; mirrored frames have swapped coordinates; frame count = `n_accepted` |
+| `00_generate/stereo.jsonl` | per-frame decision | `ok/mirrored/n_centres/n_inverted/ez_ok/reason/coord_sha256` |
+| `00_generate/generation_manifest.json` | completion commit point | `complete=true` + raw/accepted hashes + symbol table + stereo statistics |
+| `01_search/opt/conf_XXXX/` | GFN2 intermediate artifacts | one directory per frame (`xtbopt.xyz` has a fixed name and cannot be shared) |
+| `01_search/energies.jsonl` | per-frame opt results | `conf_id/status/energy_hartree/attempts/error` |
+| `01_search/basins.json` | deduplicated basins | `n_unique_basins` is independent of the retention cap; includes member lists |
+| `01_search/candidates.xyz` + `.energies` | 6 kcal candidates (internal) | not the final ensemble; never declared as an energy source |
+| `01_search/thermo.json` | thermochemistry aggregation | scope requested/actual, n_hit, n_valid, per-frame G/population, `status` |
+| `01_search/conformers.xyz` + `.energies` | final ensemble | successful G frames only; G ascending; first comment token = `G_total` |
+| `01_search/best_conformer.xyz` | G-min geometry | must have the same stereochemistry as the final ensemble |
+| `01_search/search_manifest.json` | completion commit point | on failure, keeps completed stage files and the stable failure code |
 
-三处一致性硬约束（不一致即视为资产损坏，不静默截断）：
+Three hard consistency constraints (a mismatch is treated as a corrupted asset,
+never silently truncated):
 
-1. `conformers.xyz` 帧数 == `n_conformers` == `conformers.energies` 行数；
-2. `accepted.xyz` 帧数 == 上游 manifest `n_accepted`，sha256 可复算；
-3. 最终每一帧都通过目标立体（不是抽查）。
+1. `conformers.xyz` frame count == `n_conformers` == `conformers.energies` rows;
+2. `accepted.xyz` frame count == upstream manifest `n_accepted`, sha256
+   reproducible;
+3. every final frame passes the target stereochemistry (not a spot check).
 
 ---
 
-## 5 失败矩阵与稳定失败码
+## 5 Failure matrix and stable failure codes
 
-### 5.1 生成阶段（Stage A）
+### 5.1 Generation stage (Stage A)
 
-预检与启动器是两个层次：预检失败不进入 GPU，失败码直接来自 `PreflightError`；
-启动器失败按退出码映射为稳定 `failure_type`。
+Preflight and launcher are two layers: a preflight failure never reaches the
+GPU and its code comes directly from `PreflightError`; launcher failures are
+mapped by exit code to a stable `failure_type`.
 
-| 情况 | 检测 | 结果 |
+| Situation | Detection | Result |
 |---|---|---|
-| avgflow 未启用 / repo / python / checkpoint / generation config 缺失 | 静态预检 | `PreflightError`（`avgflow_disabled`、`*_missing`、`generation_config_missing`），不烧 GPU |
-| SMILES 不可解析 / 多片段 / 原子数 ≥ 100 / 元素不在白名单 / 立体未指定 / 已定义 N 中心 | 静态预检 | `PreflightError`（`invalid_smiles`、`multi_fragment`、`natoms_exceeds_limit`、`element_not_supported`、`stereo_*`），不烧 GPU |
-| 无 CUDA GPU（启动器检查 `jax.default_backend()`） | 启动器退出码 **10** | `failure_type="no_gpu"` |
-| 生成 OOM / 启动器硬失败 | 启动器退出码 **11** | `failure_type="oom"`；batch 64→32→16 降级后仍失败即失败 |
-| 启动器侧原子数/元素/立体检查失败 | 启动器退出码 **12** | `failure_type="atom_limit"` |
-| checkpoint 缺失或无法加载 | 启动器退出码 **13** | `failure_type="checkpoint"` |
-| 到 raw 上限仍 `accepted < target_accepted` | 启动器退出码 **14** | `failure_type="low_stereo_yield"`，不产出降级系综 |
-| 另一生成进程持有输出根目录锁 | 非阻塞 `flock` 失败 | `failure_type="gpu_busy"`（按 OOM 语义失败），不并发写 |
-| 超过 `timeout_seconds` | 子进程超时 | `failure_type="timeout"`；已完成的 `round_XXXX/` 保留 |
-| 启动器缺失 / 子进程无法启动 | 编排层 | `failure_type="launcher_missing"` / `"launcher_os_error"` |
-| 符号表 / 帧数 / 哈希与 manifest 不符 | 产物校验 | `atom_order_mismatch`、`raw_hash_mismatch`、`accepted_hash_mismatch`、`incomplete_generation` 等；**绝不**写 `complete=true`，也不复用 |
+| avgflow disabled / repo / python / checkpoint / generation config missing | static preflight | `PreflightError` (`avgflow_disabled`, `*_missing`, `generation_config_missing`), no GPU burned |
+| SMILES unparseable / multiple fragments / atoms ≥ 100 / element outside the whitelist / stereo unspecified / defined N centre | static preflight | `PreflightError` (`invalid_smiles`, `multi_fragment`, `natoms_exceeds_limit`, `element_not_supported`, `stereo_*`), no GPU burned |
+| no CUDA GPU (launcher checks `jax.default_backend()`) | launcher exit code **10** | `failure_type="no_gpu"` |
+| generation OOM / launcher hard failure | launcher exit code **11** | `failure_type="oom"`; after batch fallback 64→32→16 still failing means failure |
+| launcher-side atom/element/stereo check failure | launcher exit code **12** | `failure_type="atom_limit"` |
+| checkpoint missing or unloadable | launcher exit code **13** | `failure_type="checkpoint"` |
+| `accepted < target_accepted` at the raw cap | launcher exit code **14** | `failure_type="low_stereo_yield"`, no degraded ensemble |
+| another generation process holds the output-root lock | non-blocking `flock` failure | `failure_type="gpu_busy"` (fails with OOM semantics), no concurrent writes |
+| `timeout_seconds` exceeded | subprocess timeout | `failure_type="timeout"`; completed `round_XXXX/` kept |
+| launcher missing / subprocess cannot start | orchestration layer | `failure_type="launcher_missing"` / `"launcher_os_error"` |
+| symbol table / frame count / hash disagrees with the manifest | artifact validation | `atom_order_mismatch`, `raw_hash_mismatch`, `accepted_hash_mismatch`, `incomplete_generation`, etc.; **never** write `complete=true`, never reuse |
 
-批次隔离：generate 阶段抛出的 `PreflightError`/`GenerationError` 被 pipeline 记为该
-分子 `failed`（写 `molecule_summary.json` 与 `run_manifest.json` 的 `n_failed`），
-同批其他分子继续。CLI 实测 `CC(F)Cl` → exit 1、
-`failure_type="stereo_unspecified_stereocentre"`、`n_failed=1`。
+Batch isolation: `PreflightError`/`GenerationError` raised during the generate
+stage are recorded by the pipeline as that molecule `failed` (written into
+`molecule_summary.json` and the `n_failed` count of `run_manifest.json`), and
+the rest of the batch continues. CLI measurement: `CC(F)Cl` → exit 1,
+`failure_type="stereo_unspecified_stereocentre"`, `n_failed=1`.
 
-### 5.2 精修阶段（Stage B）
+### 5.2 Refinement stage (Stage B)
 
-`failure_type` 是稳定码，写入 `search_manifest.json`；失败时已完成阶段文件保留。
+`failure_type` is the stable code written into `search_manifest.json`; on
+failure, completed stage files are kept.
 
-| `failure_type` | 触发条件 | 处置 |
+| `failure_type` | Trigger | Handling |
 |---|---|---|
-| `low_stereo_yield` | accepted 帧数 < `min_accepted`(256) | failed；`yield_tier="failed"` |
-| `relaxation_failed` | GFN2 批失败率 > `max_failure_fraction`(5%) | failed；保留逐帧错误 |
-| `post_opt_stereo_failure` | post-opt 复检 pass_rate < 0.95 | failed；0.95–0.99 仅 warning |
-| `no_optimized_conformers` | 没有任何帧通过优化 + 复检 | failed |
-| `insufficient_candidates` | 6 kcal 窗内唯一盆地 < `min_retained`(20) | failed |
-| `thermo_failed` | 热化学层无法产出可用结果（空池/方法栈不一致等） | failed |
-| `thermo_insufficient` | 成功 G 帧 < `min_retained`(20) | failed；不回退电子系综 |
-| `final_stereo_violation` | 最终帧未通过目标立体 | failed（实现缺陷或输入损坏） |
-| `raw_hash_mismatch` | accepted sha256 与上游 manifest 不符 | failed；拒绝消费被替换的 seed bank |
-| `atom_order_mismatch` | accepted 符号表与 `AddHs(smiles)` 不一致 | failed；不猜置换 |
+| `low_stereo_yield` | accepted frame count < `min_accepted`(256) | failed; `yield_tier="failed"` |
+| `relaxation_failed` | GFN2 batch failure rate > `max_failure_fraction`(5%) | failed; per-frame errors kept |
+| `post_opt_stereo_failure` | post-opt re-check pass_rate < 0.95 | failed; 0.95–0.99 only warns |
+| `no_optimized_conformers` | no frame survives optimisation + re-check | failed |
+| `insufficient_candidates` | unique basins inside the 6 kcal window < `min_retained`(20) | failed |
+| `thermo_failed` | the thermochemistry layer cannot produce a usable result (empty pool, inconsistent method stack, etc.) | failed |
+| `thermo_insufficient` | successful G frames < `min_retained`(20) | failed; no electronic fallback |
+| `final_stereo_violation` | a final frame fails the target stereochemistry | failed (implementation defect or corrupted input) |
+| `raw_hash_mismatch` | accepted sha256 disagrees with the upstream manifest | failed; refuse the replaced seed bank |
+| `atom_order_mismatch` | accepted symbol table disagrees with `AddHs(smiles)` | failed; permutations are not guessed |
 
-热化学层内部的 reason（`thermo_failure_strict`、`thermo_no_valid_free_energy` 等）
-在 search 层归一化：只有 `min_retained` 不足保留为 `thermo_insufficient`，其余统一
-记为 `thermo_failed`。批量消费者只需要处理这两个稳定码。
+Internal thermochemistry reasons (`thermo_failure_strict`,
+`thermo_no_valid_free_energy`, etc.) are normalised in the search layer: only a
+`min_retained` shortfall remains `thermo_insufficient`; everything else becomes
+`thermo_failed`. Batch consumers only need to handle these two stable codes.
 
-### 5.3 质量分级（正交维度）
+### 5.3 Quality tiers (orthogonal dimensions)
 
-| 维度 | 取值 | 含义 |
+| Dimension | Values | Meaning |
 |---|---|---|
 | `yield_tier` | `failed` / `low_yield` / `normal` | accepted < 256 / 256–511 / ≥ 512 |
-| `thermo_status` | `complete` / `incomplete` / `skipped` | 全部成功 / 部分失败但成功帧 ≥ 20 / 未启用热化学 |
+| `thermo_status` | `complete` / `incomplete` / `skipped` | all successful / partial failure but ≥ 20 successful frames / thermochemistry disabled |
 
-两者**不混写**：产率低不等于热化学失败，热化学不完整也不改变产率分级。
-批次层另有 `complete / partial / failed / skipped / waiting` 五种分子状态（见
-`CONTRACTS.md` §9）；`waiting` 表示 `--class cpu` 时上游生成尚未完成，不算失败。
+The two are **never mixed**: a low yield does not mean a thermochemistry
+failure, and incomplete thermochemistry does not change the yield tier. The
+batch layer has five additional molecule states —
+`complete / partial / failed / skipped / waiting` (see `CONTRACTS.md` §9);
+`waiting` means the upstream generation has not finished under `--class cpu`
+and is not a failure.
 
 ---
 
-## 6 成本模型
+## 6 Cost model
 
-### 6.1 单位成本（标定锚点，68 原子、20 物理核、20 并发）
+### 6.1 Unit costs (calibration anchors, 68 atoms, 20 physical cores, 20 concurrent)
 
-| 项 | 数值 | 说明 |
+| Item | Value | Note |
 |---|---:|---|
-| AvgFlow 生成 | 0.25–0.31 s/raw 帧 | 4096 帧 ≈21 min；8192 ≈25–41 min；47 原子 4096 ≈11 min |
-| 立体门 | 10–30 s / 4096 帧 | 相对总成本可忽略 |
-| GFN2 opt | 18.25 s/构象（负载中位，p90 33 s） | 47 原子约 4–6 s/构象；256 帧 / 20 并发 ≈4 min |
-| 去重 + 选窗 | 1–3 min | 与 accepted 数近似平方相关，但有安全预筛 |
-| HF-3c 单点 | 58 s/构象（68 原子） | 1 core/job，20 并发 |
-| mRRHO | 65 s/构象（68 原子） | 1 core/job，20 并发；mRRHO 是主成本 |
-| 热化学 top100 | ≈20 min（68 原子）/ ≈9 min（47 原子） | HF-3c + mRRHO |
-| 热化学 all（≤1000） | +1.5–2 h（68 原子）/+0.5–1 h（47 原子） | guard 升级时按 all 计 |
-| 存储 | raw 4096 帧 ≈15 MB；优化后 ≈20 MB；清理后 <100 MB/分子 | 整批 <5 GB |
+| AvgFlow generation | 0.25–0.31 s/raw frame | 4096 frames ≈ 21 min; 8192 ≈ 25–41 min; 47 atoms 4096 ≈ 11 min |
+| Stereo gate | 10–30 s / 4096 frames | negligible relative to the total |
+| GFN2 opt | 18.25 s/conformer (loaded median, p90 33 s) | 47 atoms ≈ 4–6 s/conformer; 256 frames / 20 concurrent ≈ 4 min |
+| Dedup + selection | 1–3 min | roughly quadratic in the accepted count, with a safe prefilter |
+| HF-3c single point | 58 s/conformer (68 atoms) | 1 core/job, 20 concurrent |
+| mRRHO | 65 s/conformer (68 atoms) | 1 core/job, 20 concurrent; mRRHO is the main cost |
+| Thermochemistry top100 | ≈20 min (68 atoms) / ≈9 min (47 atoms) | HF-3c + mRRHO |
+| Thermochemistry all (≤1000) | +1.5–2 h (68 atoms) / +0.5–1 h (47 atoms) | guard escalation is charged as all |
+| Storage | 4096 raw frames ≈ 15 MB; optimised ≈ 20 MB; <100 MB/molecule after cleanup | whole batch <5 GB |
 
-### 6.2 单分子包络（自适应口径）
+### 6.2 Per-molecule envelope (adaptive caliber)
 
-| 场景 | GPU 阶段 | CPU 阶段 | 合计 |
+| Scenario | GPU stage | CPU stage | Total |
 |---|---:|---:|---:|
-| 68 原子、高产率（1 轮 2048 raw → ~390 合法） | ≈11 min | opt ≈6 min + 去重 1–3 min + top100 20 min | ≈40 min |
-| 54 原子、5 中心低产率（10240 raw → 285 合法，实测） | ≈43 min（2592 s） | ≈14 min（实测，含 285 帧 opt 与 130 帧 escalated 热化学） | ≈1 h |
-| 47 原子、低产率（1 轮） | ≈6 min | opt ≈4 min + top100 9 min | ≈20–25 min |
+| 68 atoms, high yield (1 round of 2048 raw → ~390 valid) | ≈11 min | opt ≈6 min + dedup 1–3 min + top100 20 min | ≈40 min |
+| 54 atoms, 5 centres, low yield (10240 raw → 285 valid, measured) | ≈43 min (2592 s) | ≈14 min (measured, incl. 285-frame opt and 130-frame escalated thermochemistry) | ≈1 h |
+| 47 atoms, low yield (1 round) | ≈6 min | opt ≈4 min + top100 9 min | ≈20–25 min |
 
-两个真实 LSF 锚点（41/54 原子、20 核、含热化学）：CPU 任务分别 **6.1 min** 与
-**14.0 min**；同批 GPU 任务 19.0 min 与 43.2 min。可见小分子的实际成本远低于
-68 原子设计表，估预算时应按 `natoms` 与 accepted 池大小缩放，而不是套单点值。
+Two real LSF anchors (41/54 atoms, 20 cores, incl. thermochemistry): the CPU
+jobs took **6.1 min** and **14.0 min** respectively; the GPU jobs in the same
+batch took 19.0 min and 43.2 min. The measured cost of small molecules is well
+below the 68-atom design table, so estimate by scaling with `natoms` and the
+accepted pool size rather than applying a single-point value.
 
-### 6.3 批量
+### 6.3 Batch
 
-- GPU 与 CPU 可以并行排队（不同节点）；本项目 `--class all` 按"先生成全部、再精修
-  全部"串行，避免同一输出根目录下的资源争用。
-- 经验包络：0.3–1.5 h/分子（随原子数、产率、是否 escalated 变化）；24 分子批量
-  约 8–36 h CPU 时间量级，GPU 约占其中 4–17 h。数量级估算，不作承诺。
-- 单个分子没有"跑 12 h"的尾部风险：生成有 16384 raw 硬上限，opt 帧数由 accepted
-  决定，热化学有 1000 池上限。
+- GPU and CPU can queue in parallel (different nodes); `--class all` in this
+  project runs "generate everything first, then refine everything" serially to
+  avoid resource contention inside the same output root.
+- Empirical envelope: 0.3–1.5 h/molecule (varies with atom count, yield and
+  whether thermochemistry escalated); a 24-molecule batch is on the order of
+  8–36 h of CPU time, with GPU taking about 4–17 h of that. Order-of-magnitude
+  estimate, not a promise.
+- A single molecule has no "runs for 12 h" tail risk: generation has a hard
+  16384-raw cap, the opt frame count is determined by accepted, and
+  thermochemistry has a 1000-frame pool cap.
 
 ---
 
-## 7 验收与标定判据
+## 7 Acceptance and calibration criteria
 
-> 下列门槛沿用原 RPH pilot 的验收口径，作为本项目**首轮标定**的目标；在标定完成前
-> 它们是"待验证判据"，不是已达成的事实。标定方法见 `docs/CALIBRATION.md`。
+> These thresholds follow the original RPH pilot acceptance caliber and serve
+> as targets for this project's **first calibration round**; until calibration
+> is complete they are "criteria to be verified", not established facts. The
+> calibration method is in [CALIBRATION.md](CALIBRATION.md).
 
-| 指标 | 判据 | 备注 |
+| Metric | Criterion | Note |
 |---|---|---|
-| 全局最低能盆地命中（13 物种回放） | **12/13** | `052_1` 例外（最低能首现 raw #7872，4096 帧覆盖不足） |
-| CREST ≤1 kcal 盆地召回 | 盆地 ≤10 → ≥90%；11–19 → ≥85%；≥20 → 只记录 | `052_1`（40 盆地）与 `051_1`（22 盆地）是已知弱项 |
-| `039_1`（3 中心 + E/Z） | **6/6** | 400 帧探针的 5/6 不算数 |
-| top100 布居覆盖率（3 物种，含 `052_1`，vs all） | ≥98% | 不达标 → 该分子自动 escalated |
-| 最终 `conformers.xyz` | 每帧有 G；帧数 = `n_conformers` = energies 行数；100% 目标立体 | 硬断言 |
-| 热化学成功率 | ≥95%；最终 `n_imag = 0` | 虚频帧按失败处理 |
-| `best_conformer.xyz` | 等于成功 G 帧的 G-min | 与最终系综同立体 |
+| Global-minimum basin hit (13-species replay) | **12/13** | `052_1` is the exception (lowest-energy first appearance at raw #7872; 4096 frames under-cover it) |
+| CREST ≤1 kcal basin recall | ≤10 basins → ≥90%; 11–19 → ≥85%; ≥20 → record only | `052_1` (40 basins) and `051_1` (22 basins) are known weak spots |
+| `039_1` (3 centres + E/Z) | **6/6** | the 400-frame probe's 5/6 does not count |
+| top100 population coverage (3 species incl. `052_1`, vs all) | ≥98% | below target → that molecule escalates automatically |
+| Final `conformers.xyz` | every frame has G; frame count = `n_conformers` = energies rows; 100% target stereochemistry | hard assertion |
+| Thermochemistry success rate | ≥95%; final `n_imag = 0` | imaginary-frequency frames are treated as failures |
+| `best_conformer.xyz` | equals the G-min of the successful G frames | same stereochemistry as the final ensemble |
 
-超出 1 kcal 的盆地覆盖不作为硬门槛：13 物种 4096 raw 的实测平均只有 94.2%，达不到
-"全部命中"；这些数字只作为观测值记录。低产率分子按 `yield_tier` 标注，不要求全中。
-
----
-
-## 8 已知限制
-
-1. **原子数上限 100（严格）**：≥100 时 AvgFlow 内部切到 ARPACK（随机起始向量，可能
-   不可复现），且 diffrax 报错信息不可读；预检直接拒绝。99 原子的成本按 68 原子的
-   1.5–2× 估算。
-2. **分布外风险**：AvgFlow 训练于 GEOM-Drugs；含 Si/TBS 保护基的体系属分布外，
-   覆盖率可能偏低。标定集是 13 个药物化学物种，不是通用化学空间。
-3. **没有 CREST 回退**：GPU 缺失、OOM、checkpoint 问题、低产率都是硬失败；不降级、
-   不换引擎。这是有意的取舍，要求调用方看到失败而不是拿到坏数据。
-4. **没有 DFT**：HF-3c + GFN2 mRRHO 是"够用的相对能"，不是发表级热化学；气相、
-   无溶剂化；虚频帧会被丢弃而不是被校正。
-5. **立体化学是硬约束**：未指定立体、已定义 N 中心、多片段、白名单外元素都会预检
-   失败；3–5 个手性中心的物种产率可能低到 2–3%，16384 raw 上限也可能不够。
-6. **top100 是近似**：只在 `034_1` 的 150 帧上验证过 99.5% 布居覆盖；换数据必须
-   复核，不达标时 guard 会升级到 all。
-7. **6 kcal 窗会截断**：GFN2 电子能高于 6 kcal 的盆地不进入候选；对"高能但关键"的
-   构象（如反应构象）可能不够，需按具体科学问题调窗并重标定。
-8. **GPU 显存与 CPU 生成**：8 GB 卡上 batch 64 是实测值；OOM 时依次降 32/16，但降级
-   路径本身未实测。一个进程只跑一个分子是稳妥做法。`avgflow.device: cpu` 只用于极小
-   样本 sanity（≈26 s/构象），不是生产后端。
-9. **确定性边界**：同一 seed 下同 batch 前几帧坐标差约 2e-6 Å，不是逐位复现；
-   `manifest` 不记录 GPU 型号/驱动，换卡后的可复现性边界未验证。
-10. **热化学熵项**：298 K 下熵项可达数 kcal，电子能排序 ≠ 自由能排序；本项目固定
-    用 G 排序，热化学失败或 `incomplete` 时只保留成功 G 帧，系综会变小。
+Basin coverage beyond 1 kcal is not a hard gate: the measured average for the
+13 species at 4096 raw is only 94.2%, so "hit everything" is not reachable;
+those numbers are recorded as observations only. Low-yield molecules are marked
+by `yield_tier` and are not required to hit everything.
 
 ---
 
-## 9 状态与未定事项
+## 8 Known limitations
 
-| 条目 | 状态 | 说明 |
+1. **Atom-count limit 100 (strict)**: at ≥100, AvgFlow switches internally to
+   ARPACK (random starting vectors, possibly non-reproducible) and the diffrax
+   error message is unreadable; preflight rejects such molecules directly. The
+   cost of 99 atoms is estimated at 1.5–2× that of 68 atoms.
+2. **Out-of-distribution risk**: AvgFlow was trained on GEOM-Drugs; systems
+   containing Si/TBS protecting groups are out of distribution and coverage may
+   be low. The calibration set is 13 medicinal-chemistry species, not general
+   chemical space.
+3. **No CREST fallback**: missing GPU, OOM, checkpoint problems and low yield
+   are all hard failures; no degradation, no engine swap. This is a deliberate
+   trade-off: the caller must see the failure instead of receiving bad data.
+4. **No DFT**: HF-3c + GFN2 mRRHO is a "good enough relative energy", not
+   publication-grade thermochemistry; gas phase, no solvation; imaginary-
+   frequency frames are discarded rather than corrected.
+5. **Stereochemistry is a hard constraint**: unspecified stereo, defined N
+   centres, multiple fragments and out-of-whitelist elements all fail at
+   preflight; species with 3–5 stereocentres may have yields as low as 2–3%,
+   and even the 16384-raw cap may be insufficient.
+6. **top100 is an approximation**: the 99.5% population coverage was verified
+   only on 150 frames of `034_1`; it must be re-checked on new data, and if it
+   falls short the guard escalates to all.
+7. **The 6 kcal window truncates**: basins whose GFN2 electronic energy is more
+   than 6 kcal above the minimum never become candidates; for "high-energy but
+   important" conformers (e.g. reactive conformations) this may be insufficient,
+   and the window must be adjusted and recalibrated for the specific scientific
+   question.
+8. **GPU memory and CPU generation**: batch 64 is the measured value on an 8 GB
+   card; on OOM it drops to 32/16, but the fallback path itself has not been
+   measured. One process per molecule is the safe pattern. `avgflow.device: cpu`
+   is only for tiny sanity samples (≈26 s/conformer), not a production backend.
+9. **Determinism boundary**: with the same seed, the first frames of the same
+   batch differ by about 2e-6 Å; this is not bitwise reproducibility. The
+   `manifest` does not record the GPU model/driver, so the reproducibility
+   boundary after changing cards is unverified.
+10. **Thermochemistry entropy term**: at 298 K the entropy term can reach
+    several kcal, so electronic-energy ranking ≠ free-energy ranking; this
+    project always ranks by G, and when thermochemistry fails or is
+    `incomplete`, only successful G frames are kept, shrinking the ensemble.
+
+---
+
+## 9 Status and open items
+
+| Item | Status | Note |
 |---|---|---|
-| 模块实现 | 完成（2026-12-09） | 离线测试套件 **202 passed / 3 skipped**；真实 GPU/xTB/ORCA smoke 通过 |
-| 本地端到端 smoke | 完成（非标定） | `configs/smoke.yaml`（`target_accepted=8`、`min_retained=3`，**不是科学配置**）；2-丁醇 `C[C@H](O)CC`：64/64 accepted → 64/64 optimized → post-opt 1.0 → 3 basins → 3 个 G 帧，`best G = -230.55891479 Eh`。只证明链路可跑，不能作为数据或标定依据 |
-| 批次失败隔离 | 完成 | generate 阶段的 `PreflightError`/`GenerationError` 记为该分子 `failed`，同批继续；CLI 实测 `CC(F)Cl`（未指定手性）→ exit 1、`failure_type="stereo_unspecified_stereocentre"`、`n_failed=1` |
-| 本项目首轮标定 | in progress | 尚未做 13 物种回放、top100 覆盖率与盆地召回；`CALIBRATION.md` 给的是 RPH 证据与复测方法 |
-| `051_1`/`052_1` 类弱覆盖物种的处置 | 记录 | 按 `yield_tier` 与盆地召回记录，不做单物种特调 |
+| Module implementation | complete (2026-12-09) | offline test suite **205 passed / 3 skipped**; real GPU/xTB/ORCA smoke passed |
+| Local end-to-end smoke | complete (not calibration) | `configs/smoke.yaml` (`target_accepted=8`, `min_retained=3`, **not a scientific configuration**); 2-butanol `C[C@H](O)CC`: 64/64 accepted → 64/64 optimized → post-opt 1.0 → 3 basins → 3 G frames, `best G = -230.55891479 Eh`. Only proves the pipeline runs; not data or calibration evidence |
+| Batch failure isolation | complete | `PreflightError`/`GenerationError` during generate mark that molecule `failed` and the batch continues; CLI measurement `CC(F)Cl` (unspecified chirality) → exit 1, `failure_type="stereo_unspecified_stereocentre"`, `n_failed=1` |
+| This project's first calibration | in progress | 13-species replay, top100 coverage and basin recall not yet done; `CALIBRATION.md` gives RPH evidence and the re-measurement method |
+| Handling of weakly covered species such as `051_1`/`052_1` | recorded | recorded via `yield_tier` and basin recall; no per-species tuning |
 
-> smoke 配置的括号值与 `-230.55891479 Eh` 只属于 smoke，不能与 `CALIBRATION.md` 的
-> RPH 标定数字混用；正式数据必须用 `configs/default.yaml` 生产口径。口径变更须同时改
-> `docs/CONTRACTS.md` 与本文，并在 `CALIBRATION.md` 留重测记录。
+> The bracketed values and `-230.55891479 Eh` in the smoke configuration belong
+> to the smoke run only and must not be mixed with the RPH calibration numbers
+> in `CALIBRATION.md`; production data must use the `configs/default.yaml`
+> caliber. Any caliber change must update `docs/CONTRACTS.md` and this document
+> together and leave a re-measurement record in `CALIBRATION.md`.

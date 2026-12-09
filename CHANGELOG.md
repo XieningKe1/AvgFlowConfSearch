@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Installation is now split into two documented flows: **for humans** (conda
+  recommended, `environment.yml`) and **for AI agents / CI** (scripted,
+  non-interactive). A pip-only alternative remains.
+- All documentation is bilingual: English primary (`docs/*.md`,
+  `README.md`) with Chinese counterparts (`docs/*.zh-CN.md`,
+  `README.zh-CN.md`).
+
 ### Added
 - Documented the supported NVIDIA GPU matrix (CUDA-12 JAX wheels: compute
   capability >= 5.2, Linux driver >= 525, >= 8 GiB VRAM recommended) in

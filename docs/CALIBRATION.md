@@ -1,337 +1,352 @@
-# 标定证据与复测方法
+# Calibration Evidence and Re-measurement Method
 
-> **来源声明**：本文件的所有数字都来自原 RPH V5-L4 的标定跑（2026-12-05 至
-> 2026-12-08；本机 GTX 1070 Ti 8 GB、20 物理核、xTB 6.7.1、ORCA 6.1.1），
-> **不是本项目（AvgFlowConfSearch）产出的**，也不构成对新数据、新机器、新分子
-> 的保证。它们的用途只有两个：
+> English | [简体中文](CALIBRATION.zh-CN.md)
+
+> **Source statement**: every number in this file comes from the calibration runs of the
+> original RPH V5-L4 (2026-12-05 to 2026-12-08; this machine: GTX 1070 Ti 8 GB, 20 physical
+> cores, xTB 6.7.1, ORCA 6.1.1). They were **not produced by this project
+> (AvgFlowConfSearch)**, and they are no guarantee for new data, new machines or new
+> molecules. They serve exactly two purposes:
 >
-> 1. 解释 `docs/WORKFLOW.md` 里每个设计选择为什么成立；
-> 2. 给出复测时应达到的量级，供本项目首轮标定对照。
+> 1. Explain why each design choice in `docs/WORKFLOW.md` holds;
+> 2. Give the magnitudes a re-measurement should reach, as a reference for this project's first calibration round.
 >
-> 本项目自己的标定：**in progress**。在完成之前，下文所有数字都按"历史标定证据"
-> 引用，不能写成"本项目实测"。
+> This project's own calibration: **in progress**. Until it is complete, every number below
+> is cited as "historical calibration evidence" and must not be written up as "measured in this project".
 
-阅读约定：
+Reading conventions:
 
-- 能量单位未注明时为 kcal/mol；`SP` = GFN2 单点，`opt` = GFN2 几何优化；
-- "样本"指该实验实际使用的构象数/物种数，**不是生产预算**；
-- 表格最后一列是本项目对应的设计结论，不是对测得值的重复。
+- Energy units are kcal/mol unless noted; `SP` = GFN2 single point, `opt` = GFN2 geometry optimisation;
+- "Sample" means the number of conformers/species actually used in that experiment, **not the production budget**;
+- The last column of each table is the corresponding design conclusion for this project, not a repetition of the measured value.
 
 ---
 
-## 1 为什么必须做 GFN2 优化
+## 1 Why GFN2 optimisation is mandatory
 
-样本：`row_034_1`（68 原子，含 Si），随机抽 200 个 AvgFlow 构象；`row_039_1`
-（47 原子）用于对比原子数的影响。来源：RPH 设计文档 §2.3 与附录 A。
+Sample: `row_034_1` (68 atoms, contains Si), 200 AvgFlow conformers drawn at random; `row_039_1` (47 atoms) is used to compare the effect of atom count. Source: RPH design document §2.3 and Appendix A.
 
-| 实验 | 样本 | 结果 | 对工作流的含义 |
+| Experiment | Sample | Result | Implication for the workflow |
 |---|---|---|---|
-| GFN2 SP 与 GFN2 opt 的能级秩相关 | 200 构象 | Spearman **0.566** | 单点排序会系统性错杀；B1 必须做几何优化 |
-| `SP ≤ min+3` 预筛召回 | 同上 | 真低能（opt ≤3 kcal）98 个只召回 **41 个（42%）** | 不允许用 SP 预筛决定谁进 opt |
-| `SP ≤ min+10` 预筛 | 同上 | 保留 96% 构象 | 宽预筛省不了工作量，只有 `target_accepted` 能省 |
-| SP 耗时 | 同上 | 0.35 s/构象（1 线程） | SP 便宜但不可信；成本不是问题，正确性才是 |
-| opt 耗时（负载） | 同上 | 中位 **18.25 s**、均值 20.6 s、p90 33 s | 成本模型按负载中位计，不用空载 9.15 s |
-| opt 耗时（47 原子） | `row_039_1` | 空载中位 3.98 s、30 并发 6.0 s | 成本随原子数近似线性，预算要按 `natoms` 缩放 |
-| MMFF 预优化 + GFN2 opt | 50 构象 | 时间几乎不变；**40% 构象落到不同盆地**；\|ΔE\| 均值 1.32 kcal | 力场预优化会改变盆地归属，不能当预筛 |
-| `--opt loose` | 30 构象 | 快 2.2×；\|ΔE\| 均值 **0.88 kcal**、最大 3.5 kcal | 只能当粗结构，不能作为最终能量 |
-| raw 构象两两重原子 RMSD | 20 构象 | 最近邻最小 0.62 Å、中位 1.86 Å | raw 上没有近重复，"先聚类再 opt"省不了精修 |
-| 并发扩展 | 同一 40-job 批次 | 20 workers 25.6 s vs 40 workers 28.5 s（0.90×） | 20 路是本机拐点；更多并发不划算 |
-| 原子序反证 | 4 物种 × 64 帧 × 全部化学键 | 平均偏差 0.023 Å、最大 0.287 Å | `AddHs(smiles)` 输出序成立，全流程零置换 |
-| CPU 生成（对照） | 68 原子、100 步 | ≈26 s/构象；8192 帧 ≈59 h | GPU 是硬依赖；CPU 生成只用于调试/小样本 |
+| Rank correlation between GFN2 SP and GFN2 opt energies | 200 conformers | Spearman **0.566** | single-point ranking systematically rejects the wrong frames; B1 must do geometry optimisation |
+| `SP ≤ min+3` prefilter recall | same | of 98 truly low-energy conformers (opt ≤3 kcal), only **41 recalled (42%)** | SP prefiltering must not decide who enters opt |
+| `SP ≤ min+10` prefilter | same | retains 96% of conformers | a wide prefilter saves no work; only `target_accepted` saves work |
+| SP time | same | 0.35 s/conformer (1 thread) | SP is cheap but untrustworthy; cost is not the issue, correctness is |
+| opt time (loaded) | same | median **18.25 s**, mean 20.6 s, p90 33 s | the cost model uses the loaded median, not the idle 9.15 s |
+| opt time (47 atoms) | `row_039_1` | idle median 3.98 s, 6.0 s at 30-way concurrency | cost scales roughly linearly with atom count; budgets must scale with `natoms` |
+| MMFF pre-optimisation + GFN2 opt | 50 conformers | time almost unchanged; **40% of conformers land in a different basin**; mean \|ΔE\| 1.32 kcal | force-field pre-optimisation changes basin assignment and cannot serve as a prefilter |
+| `--opt loose` | 30 conformers | 2.2× faster; mean \|ΔE\| **0.88 kcal**, max 3.5 kcal | usable only as coarse structure, not as final energy |
+| Pairwise heavy-atom RMSD between raw conformers | 20 conformers | nearest-neighbour minimum 0.62 Å, median 1.86 Å | raw frames have no near-duplicates; "cluster then opt" saves no refinement |
+| Concurrency scaling | the same 40-job batch | 20 workers 25.6 s vs 40 workers 28.5 s (0.90×) | 20-way is this machine's knee; more concurrency is not worthwhile |
+| Counter-test on atom order | 4 species × 64 frames × all chemical bonds | mean deviation 0.023 Å, max 0.287 Å | the `AddHs(smiles)` output order holds; zero permutation throughout the pipeline |
+| CPU generation (control) | 68 atoms, 100 steps | ≈26 s/conformer; 8192 frames ≈59 h | GPU is a hard dependency; CPU generation is only for debugging/small samples |
 
 ---
 
-## 2 更省的方法为什么不行（GFNFF 路线）
+## 2 Why cheaper methods fail (the GFNFF route)
 
-样本：同一批 100 个 `row_034_1` 构象。来源：RPH 设计文档 §2.3.1。
+Sample: the same batch of 100 `row_034_1` conformers. Source: RPH design document §2.3.1.
 
-| 方案 | 中位耗时/构象 | 与 GFN2 opt 的秩相关 | 相对能偏差 / 盆地一致性 | 对工作流的含义 |
+| Scheme | Median time/conformer | Rank correlation with GFN2 opt | Relative-energy deviation / basin agreement | Implication for the workflow |
 |---|---:|---:|---|---|
-| GFNFF opt + GFN2 SP | 0.64 + 0.63 = **1.27 s** | **0.680** | 相对能偏差均值 **1.11 kcal**，仅 32% ≤0.5 kcal | 快 14× 但排序不可用，否决 |
-| GFNFF 预优化 + GFN2 opt | 0.64 + 13.15 = **13.8 s**（负载） | 0.772 | **44% 构象几何差 >0.5 Å（不同盆地）** | 省 ~25% 但改变盆地，对"保留每个低能盆地"不可接受 |
-| 直接 GFN2 opt | **18.25 s**（负载；p90 33 s） | 1.0 | 0 | 采用 |
-| 只做 GFN2 SP（不 opt） | 0.35 s | 0.57（0.566） | 42% 真低能召回 | 已否决（见 §1） |
+| GFNFF opt + GFN2 SP | 0.64 + 0.63 = **1.27 s** | **0.680** | mean relative-energy deviation **1.11 kcal**, only 32% ≤0.5 kcal | 14× faster but the ranking is unusable; rejected |
+| GFNFF pre-optimisation + GFN2 opt | 0.64 + 13.15 = **13.8 s** (loaded) | 0.772 | **44% of conformers differ in geometry by >0.5 Å (different basins)** | saves ~25% but changes basins; unacceptable for "keep every low-energy basin" |
+| Direct GFN2 opt | **18.25 s** (loaded; p90 33 s) | 1.0 | 0 | adopted |
+| GFN2 SP only (no opt) | 0.35 s | 0.57 (0.566) | 42% recall of truly low-energy | already rejected (see §1) |
 
-结论：GFNFF 的势能面与 GFN2 不同，它把几何拉到"GFNFF 极小"再读 GFN2 能量，
-秩相关与相对能偏差都足以改变 1 kcal 内的排序。**最后一次几何优化/能量排序必须是
-GFN2（或更高）**；GFN1 更接近 GFN2 的说法未经标定，不能默认采用。
+Conclusion: the GFNFF potential-energy surface differs from GFN2. It pulls the geometry to a
+"GFNFF minimum" and then reads a GFN2 energy; both the rank correlation and the relative-energy
+deviation are enough to change the ordering within 1 kcal. **The final geometry optimisation/energy
+ranking must be GFN2 (or higher)**; the claim that GFN1 is closer to GFN2 has not been calibrated
+and must not be assumed.
 
 ---
 
-## 3 立体化学盲区与镜像救援
+## 3 Stereochemistry blind spot and mirror rescue
 
-样本：每物种抽 256 帧，用手性与 CIP 无关的手性体积判据。来源：RPH 设计文档 §2.4。
+Sample: 256 frames per species, using a chirality-volume criterion independent of handedness and CIP. Source: RPH design document §2.4.
 
-| 物种 | 手性中心 | 全对 | 整体镜像（可救援） | 局部反转（不可救援） | 救援后有效产率 | 对工作流的含义 |
+| Species | Stereocentres | All correct | Global mirror (rescuable) | Local inversion (not rescuable) | Effective yield after rescue | Implication for the workflow |
 |---|---:|---:|---:|---:|---:|---|
-| `034_1` | 1 | 126 | 130 | 0 | 100% | 单手性中心约一半是整体镜像；必须救援 |
-| `003_1` | 1 | 123 | 133 | 0 | 100% | 同上；镜像救援是常规路径而非例外 |
-| `052_1` | 2 | 99 | 104 | 53（21%） | 79% | 局部反转不可救援，只能丢弃；2 中心产率已明显下降 |
-| `039_1` | 3 + 1 E/Z | 52 | 62 | 286 | 手性 28.5%，叠加 E/Z ≈19% | 3 中心 + E/Z 的产率不足以靠"多生成"解决 |
+| `034_1` | 1 | 126 | 130 | 0 | 100% | about half of single-stereocentre frames are global mirrors; rescue is mandatory |
+| `003_1` | 1 | 123 | 133 | 0 | 100% | same as above; mirror rescue is a routine path, not an exception |
+| `052_1` | 2 | 99 | 104 | 53 (21%) | 79% | local inversion is not rescuable and can only be discarded; yield already drops clearly at 2 centres |
+| `039_1` | 3 + 1 E/Z | 52 | 62 | 286 | chirality 28.5%, ≈19% with E/Z compounded | the yield of 3 centres + E/Z cannot be solved by "generating more" |
 
-| 其他证据 | 结果 | 对工作流的含义 |
+| Other evidence | Result | Implication for the workflow |
 |---|---|---|
-| E/Z 一致性 | `003_1` 163/256、`006_1` 128/256、`032_1` 129/256 | E/Z 也约 50/50，必须与手性一起逐帧过滤 |
-| post-opt 复检一致性 | `034_1` 200/200、`039_1` 400/400 帧分类一致；E/Z 有 1/400 帧翻转 | 复检保留（无条件），且不能只抽查 |
-| 最低能结构陷阱 | `039_1` 全体 400 帧的最低能结构是双中心翻转的非对映体（原始记录 -1.876 kcal）；正确立体最低能只比 CREST 高 0.008 kcal | 1 帧假阳性进入 top100 就会劫持 `best`；B7 必须 100% 断言 |
-| 真实 5 中心产物 | `sp_row_036_product`：10240 raw → 285 accepted，pass_rate **0.02783** | 低产率是真实存在的硬限制；自适应轮次 + 16384 上限是兜底 |
-| 真实 3 中心底物 | `sp_row_036_1`：4096 raw → 435 accepted，mirrored=210，pass_rate 0.1062 | 镜像救援在真实数据中占相当比例 |
+| E/Z consistency | `003_1` 163/256, `006_1` 128/256, `032_1` 129/256 | E/Z is also about 50/50, so it must be filtered per frame together with chirality |
+| post-opt re-check consistency | `034_1` 200/200, `039_1` 400/400 frames classified identically; E/Z flips in 1/400 frames | keep the re-check (unconditionally), and do not spot-check only |
+| Lowest-energy structure trap | across all 400 frames of `039_1`, the lowest-energy structure is the doubly-inverted diastereomer (original record -1.876 kcal); the lowest energy with the correct stereochemistry is only 0.008 kcal above CREST | 1 false-positive frame in the top100 hijacks `best`; B7 must assert 100% |
+| A real 5-stereocentre product | `sp_row_036_product`: 10240 raw → 285 accepted, pass_rate **0.02783** | low yield is a real hard limit; adaptive rounds + the 16384 cap are the fallback |
+| A real 3-stereocentre substrate | `sp_row_036_1`: 4096 raw → 435 accepted, mirrored=210, pass_rate 0.1062 | mirror rescue accounts for a substantial fraction of real data |
 
 ---
 
-## 4 去重与盆地
+## 4 Deduplication and basins
 
-来源：RPH 设计文档 §3.6 与附录 A。
+Source: RPH design document §3.6 and Appendix A.
 
-| 实验 | 样本 | 结果 | 对工作流的含义 |
+| Experiment | Sample | Result | Implication for the workflow |
 |---|---|---|---|
-| 优化后收敛重复 | `034_1` | 600 个优化构象 → **430 个不同盆地**（0.5 Å） | 不去重会按"起点数"灌水能量均值与命中率 |
-| 优化后收敛重复 | `039_1` | 400 个优化构象 → **307 个不同盆地** | 同上；不同分子比例不同，不能假设固定压缩比 |
-| 对称性感知 RMSD 成本 | 31 重原子 | 约 1 ms/对（含对称置换）；两物种 323k 次精确对齐 ≈146 s | O(n²) 可接受；仍需距离描述符预筛 |
-| raw 上是否存在近重复 | 20 构象 | 最近邻最小 0.62 Å、中位 1.86 Å | 去重必须放在 opt 之后，raw 上去重无收益且可能误删 |
+| Converged duplicates after optimisation | `034_1` | 600 optimised conformers → **430 distinct basins** (0.5 Å) | without deduplication, energy means and hit rates get inflated by "starting-point count" |
+| Converged duplicates after optimisation | `039_1` | 400 optimised conformers → **307 distinct basins** | same as above; the ratio differs by molecule, so a fixed compression factor cannot be assumed |
+| Symmetry-aware RMSD cost | 31 heavy atoms | about 1 ms/pair (including symmetry permutations); 323k exact alignments for two species ≈146 s | O(n²) is acceptable; a distance-descriptor prefilter is still needed |
+| Whether near-duplicates exist among raw frames | 20 conformers | nearest-neighbour minimum 0.62 Å, median 1.86 Å | deduplication must come after opt; deduplicating raw frames gains nothing and may delete valid frames |
 
-含义：B3 的去重是"合并重复"，不是"删低能盆地"；能量升序保证每个盆地保留最低成员；
-`n_unique_basins` 是真实可观测量，与 1000 截断无关。
+Implication: the B3 deduplication is "merge duplicates", not "delete low-energy basins"; ascending
+energy order guarantees each basin keeps its lowest member; `n_unique_basins` is a real observable,
+independent of the 1000 cutoff.
 
 ---
 
-## 5 6 kcal 窗与 top100 热化学
+## 5 6 kcal window and top100 thermochemistry
 
-### 5.1 窗口与候选
+### 5.1 Window and candidates
 
-| 证据 | 结果 | 对工作流的含义 |
+| Evidence | Result | Implication for the workflow |
 |---|---|---|
-| `row_039` 预组织能 | `preorganization_energy = 5.53 kcal`（11/999 命中） | 6.0 kcal 是"刚好够用"的边界，不是宽松值；调窗前必须重标定 |
-| 6 kcal 内候选规模 | `row_036`：113/156 个盆地 → 101/130 个候选（`truncated=true`） | 6 kcal 会裁掉一部分盆地；裁断是设计选择，不是缺陷 |
-| 保留下限 | `min_retained = 20` 个唯一盆地 | 候选太少时失败，不产出统计上无意义的系综 |
+| `row_039` preorganisation energy | `preorganization_energy = 5.53 kcal` (11/999 hits) | 6.0 kcal is a "just enough" boundary, not a loose value; the window must be recalibrated before changing it |
+| Candidate scale within 6 kcal | `row_036`: 113/156 basins → 101/130 candidates (`truncated=true`) | 6 kcal cuts off some basins; the cutoff is a design choice, not a defect |
+| Retention floor | `min_retained = 20` unique basins | fail when there are too few candidates, rather than produce a statistically meaningless ensemble |
 
-### 5.2 top100 的覆盖度
+### 5.2 top100 coverage
 
-样本：`row_034_1` 的 150 个构象，全部在 6 kcal 内，逐个算 HF-3c SP + mRRHO。
-来源：RPH 设计文档 §3.7.5。**边界：150 帧、未做立体过滤、top100 占 67%；生产是
-"约 640 个盆地取 100"，统计问题不同，不能直接外推。**
+Sample: 150 conformers of `row_034_1`, all within 6 kcal, each computed with HF-3c SP + mRRHO.
+Source: RPH design document §3.7.5. **Limits: 150 frames, no stereo filtering, top100 accounts for
+67%; production is "about 640 basins down to 100", a different statistical problem that cannot be
+extrapolated directly.**
 
-| 指标 | 结果 | 对工作流的含义 |
+| Metric | Result | Implication for the workflow |
 |---|---|---|
-| mRRHO `G(T)` 跨度 | 3.38 kcal | 熵项不可忽略，必须算 mRRHO |
-| HF-3c 与 GFN2 电子能秩相关 | Spearman **0.848** | 只用 GFN2 选 best 会排错，HF-3c 层必要 |
-| 自由能 `G` 跨度 | 8.73 kcal | `G` 排序与电子能排序是两套名次 |
-| 自由能最低点 | GFN2 第 1、HF-3c 第 2 | 最低电子能与最低自由能不一定同帧 |
-| 电子 top100 覆盖的 Boltzmann 布居 | **99.5%** | top100 在小样本上够用 |
-| 布居 >1% 且在 top100 之外的构象 | **0** | 没有重要构象被漏掉（该样本） |
-| 布居 >1% 的最大电子排名 | 25 | top100 有余量，但仍需 guard |
-| 自由能 top100 与电子 top100 重叠 | 88/100 | 12 个"新面孔"布居都很小 |
+| mRRHO `G(T)` spread | 3.38 kcal | the entropy term is not negligible; mRRHO must be computed |
+| Rank correlation between HF-3c and GFN2 electronic energies | Spearman **0.848** | selecting best from GFN2 alone picks the wrong order; the HF-3c layer is necessary |
+| Free-energy `G` spread | 8.73 kcal | `G` ranking and electronic-energy ranking are two different leaderboards |
+| Free-energy minimum | GFN2 rank 1, HF-3c rank 2 | the lowest electronic energy and the lowest free energy need not be in the same frame |
+| Boltzmann population covered by the electronic top100 | **99.5%** | top100 suffices on the small sample |
+| Conformers with population >1% and outside the top100 | **0** | no important conformer is missed (in this sample) |
+| Max electronic rank among conformers with population >1% | 25 | top100 has headroom but still needs the guard |
+| Overlap between free-energy top100 and electronic top100 | 88/100 | the 12 "new faces" all have tiny populations |
 
 ### 5.3 hit-count guard
 
-| 证据 | 结果 | 对工作流的含义 |
+| Evidence | Result | Implication for the workflow |
 |---|---|---|
-| `row_039` 命中率 | 999 帧只有 11 个命中（1.1%） | 100 帧时 P(0 hit) ≈33%，必须升级 |
-| guard 阈值 | `n_hit < 5` → `scope=all` | 防止几何命中统计静默缺失 |
-| 升级上限 | `max_pool = 1000` | 成本可控；`all_escalated` 要写入 evidence |
+| `row_039` hit rate | only 11 hits in 999 frames (1.1%) | at 100 frames P(0 hit) ≈33%, so escalation is mandatory |
+| guard threshold | `n_hit < 5` → `scope=all` | prevents silent loss of geometry-hit statistics |
+| Escalation cap | `max_pool = 1000` | cost is bounded; `all_escalated` must be written into evidence |
 
-### 5.4 热化学成本
+### 5.4 Thermochemistry cost
 
-| 项 | 68 原子 | 47 原子 | 对工作流的含义 |
+| Item | 68 atoms | 47 atoms | Implication for the workflow |
 |---|---:|---:|---|
-| HF-3c 单点 | 58 s/构象；100 个 @20 并发 ≈10 min | 约 30–40 s；100 个 ≈6 min | ORCA 不是主成本 |
-| mRRHO | 65 s/构象；100 个 ≈9 min | 25 s；100 个 ≈3 min | mRRHO 是主成本 |
-| top100 合计 | ≈20 min | ≈9 min | 默认场景可接受 |
-| all（约 700 个） | ≈1.5–2 h | ≈0.5–0.8 h | guard 升级的代价 |
-| xTB 收敛 | 1000 帧首轮 998 成功；2 个在 219 步不收敛，`--cycles 500` 后收敛 | — | 单帧重试 1 次是必要设计，不是保险 |
+| HF-3c single point | 58 s/conformer; 100 @20-way concurrency ≈10 min | about 30–40 s; 100 ≈6 min | ORCA is not the main cost |
+| mRRHO | 65 s/conformer; 100 ≈9 min | 25 s; 100 ≈3 min | mRRHO is the main cost |
+| top100 total | ≈20 min | ≈9 min | acceptable for the default scenario |
+| all (~700) | ≈1.5–2 h | ≈0.5–0.8 h | the price of guard escalation |
+| xTB convergence | 1000 frames: 998 succeeded in the first round; 2 did not converge at 219 steps, converged after `--cycles 500` | — | 1 retry per frame is a necessary design, not insurance |
 
 ---
 
-## 6 覆盖度基准（AvgFlow 13 物种）
+## 6 Coverage benchmark (AvgFlow 13 species)
 
-来源：`AVGFLOW_BENCHMARK_REPORT`（8192 构象/物种、1070 Ti），经 RPH 设计文档 §2.2/§8.1
-整理。"COV-R" = 与 CREST ≤1 kcal 盆地在 0.5 Å 判据下的覆盖率。
+Source: `AVGFLOW_BENCHMARK_REPORT` (8192 conformers/species, 1070 Ti), summarised in RPH design
+document §2.2/§8.1. "COV-R" = coverage of CREST basins within 1 kcal under the 0.5 Å criterion.
 
-| 构象数 | 平均 COV-R | 完整覆盖分子数 | 对工作流的含义 |
+| Conformer count | Mean COV-R | Molecules fully covered | Implication for the workflow |
 |---:|---:|---:|---|
-| 32 | 12.7% | 0/13 | 极小样本只能探路，不能作生产 |
-| 512 | 57.5% | 3/13 | 仍不足 |
-| 2048 | 87.8% | 8/13 | 自适应首轮的量级 |
-| 4096 | 94.2% | 10/13 | 旧固定预算的水平 |
-| 8192 | 97.9% | 11/13 | 柔性强物种仍不完整 |
+| 32 | 12.7% | 0/13 | tiny samples can only scout, not produce |
+| 512 | 57.5% | 3/13 | still insufficient |
+| 2048 | 87.8% | 8/13 | the scale of the adaptive first round |
+| 4096 | 94.2% | 10/13 | the old fixed-budget level |
+| 8192 | 97.9% | 11/13 | even then flexible species remain incomplete |
 
-| 其他指标 | 结果 | 对工作流的含义 |
+| Other metrics | Result | Implication for the workflow |
 |---|---|---|
-| 最低能构象首次命中（raw 帧索引） | 中位 343、均值 1108、最晚 7872 | 产率 50% 时对应 accepted ≈170；自适应 256 是合理起点 |
-| 局部几何可信度 | C–Si 1.901 vs 1.909 Å；C–H 1.086 vs 1.087 Å；O–Si 1.617 vs 1.638 Å | 模型局部几何可信，缺的是松弛与能量，不是键长 |
-| `052_1` 覆盖 | 40 个 ≤1 kcal 盆地，4096 覆盖 50%，8192 到 78%；全局最低能首现 #7872 | 柔性强物种是已知弱项，不作普适保证 |
-| `051_1` 覆盖 | 22 个盆地，4096 覆盖 82% | 同上 |
-| 精修带来的盆地增益 | `034_1` raw 600 帧命中 6/13，精修后 11/13；`039_1` raw 384 帧 3/6，精修后 5/6 | 精修不仅为能量，也改变盆地归属 |
-| 全局最低能（`034_1`） | K=32 命中，比 CREST 高 0.013 kcal | 最低能比"全盆地"容易得多 |
-| 全局最低能（`039_1`） | K=192 命中，+0.008 kcal，无漏盆地 | 同上 |
-| 缺失盆地首现 | `034_1` #1319/#4120；`039_1` #467 | "收全盆地"需要 K≈4096 量级；本项目按 256 合法帧起步，不承诺全盆地 |
-| 13 物种加速比 | AvgFlow 7.2 h vs CREST 55.1 h ≈ **7.6×**；按约 50% 有效产率打折 ≈3.8× | 替换的收益在方差与上限，不是每个分子都更快 |
+| First hit of the lowest-energy conformer (raw frame index) | median 343, mean 1108, latest 7872 | at 50% yield this corresponds to accepted ≈170; 256 adaptive is a reasonable starting point |
+| Local geometry trustworthiness | C–Si 1.901 vs 1.909 Å; C–H 1.086 vs 1.087 Å; O–Si 1.617 vs 1.638 Å | the model's local geometry is trustworthy; what is missing is relaxation and energy, not bond lengths |
+| `052_1` coverage | 40 basins ≤1 kcal, 4096 covers 50%, 8192 reaches 78%; the global minimum first appears at #7872 | flexible species are a known weakness; no universal guarantee |
+| `051_1` coverage | 22 basins, 4096 covers 82% | same as above |
+| Basin gain from refinement | `034_1` raw 600 frames hit 6/13, 11/13 after refinement; `039_1` raw 384 frames 3/6, 5/6 after refinement | refinement is not only for energy; it also changes basin assignment |
+| Global minimum (`034_1`) | hit at K=32, 0.013 kcal above CREST | the minimum is far easier than "all basins" |
+| Global minimum (`039_1`) | hit at K=192, +0.008 kcal, no missed basins | same as above |
+| First appearance of missing basins | `034_1` #1319/#4120; `039_1` #467 | "collect all basins" requires K≈4096; this project starts from 256 valid frames and does not promise all basins |
+| 13-species speed-up | AvgFlow 7.2 h vs CREST 55.1 h ≈ **7.6×**; discounted by ~50% effective yield ≈3.8× | the benefit of replacement lies in variance and ceiling, not in being faster for every molecule |
 
-生成成本与稳定性（补充锚点）：
+Generation cost and stability (supplementary anchors):
 
-| 证据 | 结果 | 对工作流的含义 |
+| Evidence | Result | Implication for the workflow |
 |---|---|---|
-| AvgFlow 生成（68 原子） | 4096 帧 ≈21 min；8192 帧 ≈25.2–41.0 min | 自适应首轮 2048 帧约 10–11 min；8192 只在低产率物种补轮时出现 |
-| 批处理 OOM | 13 物种同进程：第 4 个物种后 `RESOURCE_EXHAUSTED`（约 2.19 GB 分配失败），拆成 4+9 两次跑 | 生成按"一分子一进程"设计；batch 64→32→16 的降级路径未在全部物种实测 |
-| 单物种成本上界 | 4096 raw 的 68 原子旧口径约 1.8 h（负载）/2.1–2.3 h（预算）；自适应口径通常 0.3–1 h | 本项目按自适应口径估预算，不套旧固定 4096 的表 |
+| AvgFlow generation (68 atoms) | 4096 frames ≈21 min; 8192 frames ≈25.2–41.0 min | adaptive first round of 2048 frames ≈10–11 min; 8192 appears only when low-yield species need extra rounds |
+| Batch OOM | 13 species in one process: `RESOURCE_EXHAUSTED` after species 4 (allocation of about 2.19 GB failed); split into 4+9 runs | generation is designed as "one molecule per process"; the batch 64→32→16 fallback path was not measured on all species |
+| Single-species cost upper bound | 4096 raw for 68 atoms under the old caliber: about 1.8 h (loaded) / 2.1–2.3 h (budget); under the adaptive caliber, typically 0.3–1 h | this project budgets with the adaptive caliber; do not reuse the old fixed-4096 table |
 
 ---
 
-## 7 真实端到端锚点（LSF，2026-12-08）
+## 7 Real end-to-end anchor (LSF, 2026-12-08)
 
-来源：RPH 真实 LSF 任务 `row_036`（底物 41 原子 + 产物 54 原子），自适应口径
-（target 256 / raw 上限 16384）。这是最接近本项目运行方式的实测。
+Source: RPH real LSF job `row_036` (substrate 41 atoms + product 54 atoms), adaptive caliber
+(target 256 / raw cap 16384). This is the measurement closest to how this project runs.
 
-| 阶段 | 底物 `sp_row_036_1` | 产物 `sp_row_036_product` | 对工作流的含义 |
+| Stage | Substrate `sp_row_036_1` | Product `sp_row_036_product` | Implication for the workflow |
 |---|---|---|---|
-| GPU 生成 | 4096 raw / **435 accepted** / 2 轮 / 1139.2 s | 10240 raw / **285 accepted** / 5 轮 / 2592.1 s | 高产率 1–2 轮即可；低产率靠补轮，16384 上限内可救 |
-| 镜像救援 | 210 帧 | 142 帧 | 镜像救援是常规吞吐的一部分 |
-| CPU opt | 435 → 435 成功 | 285 → 285 成功 | 失败率 0 是可达到的，但设计仍按 5% 容错 |
-| post-opt 复检 | pass 未记录异常 | 1 帧拒绝，pass_rate **0.99649** | 复检确实会抓到翻转帧 |
-| 去重/候选 | 113 盆地 → 101 候选（`truncated=true`） | 156 盆地 → 130 候选 | 6 kcal 窗会裁掉一部分盆地 |
-| 热化学 | 101/101 成功，但 `n_hit=0` → `all_escalated` | 130/130 成功，`all_escalated` | guard 在真实数据上被触发两次，说明它不是纸面保护 |
-| CPU 墙钟 | 365.0 s（6.1 min） | 837.9 s（14.0 min） | 小分子实际成本远低于 68 原子设计表 |
-| `best` | `conf_0118` | `conf_0261` | G-min 帧可追踪 |
-| `yield_tier` | `low_yield`（435 ∈ 256–511） | `low_yield`（285） | 分级与实际产率一致 |
+| GPU generation | 4096 raw / **435 accepted** / 2 rounds / 1139.2 s | 10240 raw / **285 accepted** / 5 rounds / 2592.1 s | at high yield 1–2 rounds suffice; low yield leans on extra rounds and is rescuable within the 16384 cap |
+| Mirror rescue | 210 frames | 142 frames | mirror rescue is part of routine throughput |
+| CPU opt | 435 → 435 succeeded | 285 → 285 succeeded | a 0% failure rate is achievable, but the design still tolerates 5% |
+| post-opt re-check | pass, no anomaly recorded | 1 frame rejected, pass_rate **0.99649** | the re-check really does catch flipped frames |
+| Deduplication/candidates | 113 basins → 101 candidates (`truncated=true`) | 156 basins → 130 candidates | the 6 kcal window cuts off some basins |
+| Thermochemistry | 101/101 succeeded, but `n_hit=0` → `all_escalated` | 130/130 succeeded, `all_escalated` | the guard fired twice on real data, so it is not paper protection |
+| CPU wall clock | 365.0 s (6.1 min) | 837.9 s (14.0 min) | the real cost for small molecules is far below the 68-atom design table |
+| `best` | `conf_0118` | `conf_0261` | the G-min frame is traceable |
+| `yield_tier` | `low_yield` (435 ∈ 256–511) | `low_yield` (285) | the tier matches the actual yield |
 
-另有小样本 smoke（乙醇 9 原子，target 4）：1 轮 8 帧即达标，8/8 通过立体门；
-手性分子 `C[C@H](O)[C@@H](F)C`（15 原子）2 轮 16 帧、9 合法（pass_rate 0.5625，
-镜像 3 帧）。用于验证四文件契约与自适应停轮，不作为成本证据。
+There is also a small-sample smoke (ethanol, 9 atoms, target 4): 8 frames in 1 round already met
+the target, and 8/8 passed the stereo gate; the chiral molecule `C[C@H](O)[C@@H](F)C` (15 atoms)
+took 2 rounds and 16 frames, 9 valid (pass_rate 0.5625, 3 mirrored frames). This is used to
+validate the four-file contract and adaptive stopping, not as cost evidence.
 
 ---
 
-## 8 电子能口径实测（跨口径对照）
+## 8 Electronic-energy caliber measurement (cross-caliber comparison)
 
-来源：`V5_L4_ELECTRONIC_ENERGY_CALIBER.md`（RPH 2026-12-08 的 CREST GFN-FF 生成 +
-GFN2 tight 精修 + 电子能排序口径）。这一节回答的是**方法层问题**（电子能 vs 自由能、
-生成几何是否可信、预选窗风险），**不是**本项目的生成/精修基线；引用时不要把它当成
-AvgFlow 的直接对照跑。
+Source: `V5_L4_ELECTRONIC_ENERGY_CALIBER.md` (RPH's 2026-12-08 CREST GFN-FF generation + GFN2
+tight refinement + electronic-energy ranking caliber). This section answers **method-level
+questions** (electronic energy vs free energy, whether generated geometries are trustworthy, the
+risk of a preselection window); it is **not** a generation/refinement baseline for this project,
+and when citing it, do not treat it as a direct comparison run against AvgFlow.
 
-| 实验 | 样本 | 结果 | 对工作流的含义 |
+| Experiment | Sample | Result | Implication for the workflow |
 |---|---|---|---|
-| 生成端排名的可信度 | `sp_row_035_1` | GFN-FF 排名第 1 的帧用 GFN2 重优化后比最低点高 **2.18 kcal**；GFN2 全局极小在 GFN-FF 第 5/第 3 名 | 不能信任生成端/低层级排名的单一最优帧；必须整池重排序 |
-| 6 kcal 预选的截断比例 | 同上 | 3790 帧 → 585 帧（16%）进入 GFN2；三个实测的 GFN2 全局极小都在预选窗内（第 5/1/3 名） | 预选窗是风险点；本项目没有生成端预选，但"窗口会漏"的教训同样适用于 B4 |
-| GFN2 tight 精修 | 585 帧，10 核 | 2644.2 s（44 min），而 HANDOFF 按最低能帧单价估 12.5 min | 6 kcal 窗内高能/张力帧步数更多，预算不能按“最低能帧单价 × 帧数”外推 |
-| 去重 + 选窗 + IO | — | 6.6 s | 去重不是成本项 |
-| ORCA r²SCAN-3c 单点 | 1 帧 | 103.3 s | 单点相对精修可忽略 |
-| 总墙钟与加速比 | 同上 | 4593.5 s = 1.28 h；基线 CREST GFN2 搜索 47603.6 s（13.22 h）→ **10.36×** | 方法栈层级决定数量级，生成引擎决定上限 |
-| 与基线的能量差 | 同上 | 最低 GFN2 电子能 +0.0037 kcal；最优几何 RMSD 0.0195 Å（同一盆地） | 换生成引擎不会改变"最低盆地"的化学结论，差异在统计与个别物种 |
-| 熵项量级 | 同上 | 298 K 熵项可达数 kcal，而前 5 个构象电子能差 <0.1 kcal | 电子能最优 ≠ 自由能最优；本项目必须保留 mRRHO |
-| 几何层级不匹配 | 同上 | 高精度单点放在 GFN2 几何上：键长差 0.02–0.05 Å，张力体系可能有 1–3 kcal 系统偏差 | 方法栈内部自洽优先；不要把不同几何层级的数据混用 |
+| Trustworthiness of generation-side ranking | `sp_row_035_1` | the GFN-FF rank-1 frame, re-optimised with GFN2, sits **2.18 kcal** above the minimum; the GFN2 global minimum is at GFN-FF rank 5/3 | a single best frame from generation-side/low-level ranking cannot be trusted; the whole pool must be re-ranked |
+| Truncation ratio of the 6 kcal preselection | same | 3790 frames → 585 frames (16%) enter GFN2; all three measured GFN2 global minima lie inside the preselection window (ranks 5/1/3) | the preselection window is a risk point; this project has no generation-side preselection, but the lesson that "windows can miss" applies to B4 as well |
+| GFN2 tight refinement | 585 frames, 10 cores | 2644.2 s (44 min), whereas HANDOFF estimated 12.5 min from the lowest-energy-frame unit price | high-energy/strained frames inside the 6 kcal window take more steps, so budgets must not be extrapolated as "lowest-energy-frame unit price × frame count" |
+| Deduplication + window selection + IO | — | 6.6 s | deduplication is not a cost item |
+| ORCA r²SCAN-3c single point | 1 frame | 103.3 s | single points are negligible relative to refinement |
+| Total wall clock and speed-up | same | 4593.5 s = 1.28 h; baseline CREST GFN2 search 47603.6 s (13.22 h) → **10.36×** | the method-stack level sets the order of magnitude, the generation engine sets the ceiling |
+| Energy difference vs baseline | same | lowest GFN2 electronic energy +0.0037 kcal; best geometry RMSD 0.0195 Å (same basin) | changing the generation engine does not change the chemical conclusion about the "lowest basin"; the difference lies in statistics and individual species |
+| Entropy-term magnitude | same | at 298 K the entropy term can reach several kcal, while the electronic-energy difference among the top 5 conformers is <0.1 kcal | electronic-energy optimum ≠ free-energy optimum; this project must keep mRRHO |
+| Geometry-level mismatch | same | a high-accuracy single point on a GFN2 geometry: bond-length differences 0.02–0.05 Å, with possible 1–3 kcal systematic bias for strained systems | internal self-consistency of the method stack comes first; do not mix data from different geometry levels |
 
 ---
 
-## 9 在本机复测的方法
+## 9 How to re-measure on this machine
 
-### 9.1 先确认环境
+### 9.1 Confirm the environment first
 
 ```bash
 python -m pip install -e .
-avgconf doctor                 # 配置、AvgFlow 路径、GPU、xTB/ORCA、RDKit
-pytest -q                      # 离线套件，不需要 GPU/ORCA/xTB
+avgconf doctor                 # config, AvgFlow paths, GPU, xTB/ORCA, RDKit
+pytest -q                      # offline suite; no GPU/ORCA/xTB needed
 ```
 
-`doctor` 退出码非 0 时先修环境，不要带着缺引擎的状态跑标定。
+When `doctor` returns an exit code other than 0, fix the environment first; do not run calibration with engines missing.
 
-### 9.2 跑一个可对照的最小集
+### 9.2 Run a minimal comparable set
 
 ```bash
-# 1) 格式检查（--dry-run 不跑后端）
+# 1) Format check (--dry-run does not call backends)
 avgconf generate --smiles CCO --out runs/calib/ethanol --dry-run
 
-# 2) 真实生成 + 精修：用柔性分子（1-己醇，粗估约 46 个重原子盆地）
+# 2) Real generation + refinement: use a flexible molecule (1-hexanol, roughly 46 heavy-atom basins)
 avgconf generate --smiles 'CCCCCCO' --molecule-id hexanol --out runs/calib/hexanol
 avgconf search --out runs/calib/hexanol
 
-# 3) 批量格式演示（dry-run；真实批量请把分子换成柔性分子）
+# 3) Batch format demo (dry-run; for a real batch, swap in flexible molecules)
 avgconf run --input examples/molecules.yaml --out runs/calib/batch --dry-run
 
-# 4) 后端链路快速验证：2-丁醇粗估只有约 3 个盆地，只在 smoke 配置下跑得通
-#    （configs/smoke.yaml 是非科学配置，只确认 GPU/xTB/ORCA 都通）
+# 4) Quick backend-chain check: 2-butanol has only about 3 basins by rough estimate, and only works under the smoke configuration
+#    (configs/smoke.yaml is a non-scientific configuration; it only confirms GPU/xTB/ORCA are all reachable)
 avgconf generate --smiles 'C[C@H](O)CC' --molecule-id butanol \
     --out runs/calib/smoke --config configs/smoke.yaml
 avgconf search --out runs/calib/smoke --config configs/smoke.yaml
 
-# 5) 看结果
+# 5) Look at the results
 avgconf status --out runs/calib/hexanol
 avgconf report --out runs/calib/hexanol --format csv
 ```
 
-> 乙醇这类只有 1 个重原子盆地的分子无法通过 `min_retained=20` 的候选下限，会在
-> `insufficient_candidates` 失败——这是设计行为，不是环境问题。标定请用柔性分子；
-> 不要为了跑通而降低 `min_retained`，否则系综失去统计意义。
+> Molecules such as ethanol, with only 1 heavy-atom basin, cannot pass the `min_retained=20`
+> candidate floor and will fail with `insufficient_candidates` — that is design behaviour, not an
+> environment problem. Use flexible molecules for calibration; do not lower `min_retained` just to
+> make a run pass, or the ensemble loses statistical meaning.
 
-### 9.3 从产物复算指标
+### 9.3 Recompute metrics from artifacts
 
-不写额外代码也能复算的（全部是冻结产物）：
+What can be recomputed without extra code (all frozen artifacts):
 
-| 指标 | 数据来源 | 复算方式 |
+| Metric | Data source | How to recompute |
 |---|---|---|
-| 生成产率 / 镜像比例 | `00_generate/generation_manifest.json` | `n_accepted / n_frames`、`n_mirrored_rescued` |
-| opt 失败率 | `01_search/energies.jsonl` | 统计 `status != "ok"` 的行数占比 |
-| 唯一盆地数 | `01_search/basins.json` + `search_manifest.json` | `basins.json` 的 `n_unique_basins` 与 manifest 的 `n_optimized` 对比 |
-| G vs 电子能的名次差 | `01_search/thermo.json` 的 `conformers[]` | 对 `gfn2_energy_hartree` 与 `g_total_hartree` 各排一次序，算 Spearman |
-| top100 布居覆盖率 | 同一分子的 top100 与 `scope=all` 两次跑 | 比较 all 系综里有多少布居落在 top100 帧集合外（`conf_id` 对齐） |
-| 最终系综一致性 | `conformers.xyz` / `conformers.energies` / `search_manifest.json` | 帧数、行数、`n_conformers` 三者比对；抽帧跑立体判决 |
-| 热化学完整性 | `thermo.json` | `status`、`n_rejected`、`n_imag` 分布 |
+| Generation yield / mirror fraction | `00_generate/generation_manifest.json` | `n_accepted / n_frames`, `n_mirrored_rescued` |
+| opt failure rate | `01_search/energies.jsonl` | fraction of rows with `status != "ok"` |
+| Unique basin count | `01_search/basins.json` + `search_manifest.json` | compare `n_unique_basins` in `basins.json` with `n_optimized` in the manifest |
+| Rank difference between G and electronic energy | `conformers[]` in `01_search/thermo.json` | rank `gfn2_energy_hartree` and `g_total_hartree` separately, then compute Spearman |
+| top100 population coverage | two runs of the same molecule, top100 and `scope=all` | count how much of the population in the all ensemble falls outside the top100 frame set (align by `conf_id`) |
+| Final-ensemble consistency | `conformers.xyz` / `conformers.energies` / `search_manifest.json` | compare frame count, line count and `n_conformers`; sample frames and rerun the stereo decision |
+| Thermochemistry completeness | `thermo.json` | `status`, `n_rejected`, `n_imag` distributions |
 
-top100 覆盖率需要同一分子跑两次（一次默认 `scope: top100`，一次用户配置覆盖为
-`scope: all`）。这是唯一需要改配置的复测项，`--recompute thermo` 可以复用 GFN2 几何，
-不必重跑 opt。
+top100 coverage requires two runs of the same molecule (one with the default `scope: top100`, one
+with a user config override to `scope: all`). This is the only re-measurement item that needs a
+config change; `--recompute thermo` can reuse GFN2 geometries, so opt does not have to rerun.
 
-### 9.4 方法级实验（需要额外引擎调用）
+### 9.4 Method-level experiments (require extra engine calls)
 
-SP vs opt 的秩相关、GFNFF/MMFF 替代、`--opt loose` 偏差这三类实验**不在冻结 CLI 内**
-（本项目只暴露 `xtb.optimize` 与 `xtb.enso_thermo` 两个原语），需要用引擎命令直接跑：
+The three classes of experiments — SP vs opt rank correlation, GFNFF/MMFF substitution, `--opt
+loose` bias — are **not inside the frozen CLI** (this project only exposes the two primitives
+`xtb.optimize` and `xtb.enso_thermo`), so they must be run directly with engine commands:
 
 ```bash
-# GFN2 单点（1 线程；逐帧在独立目录里跑）
+# GFN2 single point (1 thread; run each frame in its own directory)
 xtb in.xyz --sp --gfn 2 --chrg 0 --uhf 0 -P 1
 
-# GFN2 优化（normal / loose 两档对照）
+# GFN2 optimisation (normal / loose side-by-side)
 xtb in.xyz --opt --gfn 2 --chrg 0 --uhf 0 -P 1
 xtb in.xyz --opt loose --gfn 2 --chrg 0 --uhf 0 -P 1
 ```
 
-要求：同一批帧、同一电荷/多重度、同一溶剂设置；每帧独立目录（`xtbopt.xyz` 文件名
-固定，共用目录会互相覆盖）。样本量至少 100 帧（`034_1` 的标定用 200 帧），报告
-Spearman、相对能偏差分布、以及"落到不同盆地"的比例（对称性感知 RMSD ≥0.5 Å）。
+Requirements: the same batch of frames, the same charge/multiplicity, the same solvation settings;
+an independent directory per frame (`xtbopt.xyz` has a fixed file name, so a shared directory
+overwrites itself). Use at least 100 frames (the `034_1` calibration used 200), and report
+Spearman, the relative-energy deviation distribution, and the fraction "landing in a different basin"
+(symmetry-aware RMSD ≥0.5 Å).
 
-### 9.5 记录模板
+### 9.5 Record template
 
-每次复测把下面几项写进 `docs/CALIBRATION.md` 的末尾或独立记录：
+For each re-measurement, write the following items at the end of `docs/CALIBRATION.md` or in a separate record:
 
-| 字段 | 示例 |
+| Field | Example |
 |---|---|
-| 日期 / 机器 | 2026-12-xx / 本机 |
-| GPU 型号、驱动、jax 版本 | 从 `generation_manifest.json` 与 `nvidia-smi` 取 |
-| checkpoint sha256、generation config sha256 | `generation_manifest.json` |
-| 配置 sha256 | `run_manifest.json` 的 `config_sha256` |
-| 分子（smiles、natoms、立体中心数） | 输入 YAML |
-| 产率 / 盆地数 / top100 覆盖率 / G-电子能秩相关 | §9.3 的复算 |
-| 与本文历史值的偏差 | 明确写"变大/变小/一致"及可能原因 |
+| Date / machine | 2026-12-xx / this machine |
+| GPU model, driver, jax version | taken from `generation_manifest.json` and `nvidia-smi` |
+| checkpoint sha256, generation config sha256 | `generation_manifest.json` |
+| Config sha256 | `config_sha256` in `run_manifest.json` |
+| Molecule (smiles, natoms, number of stereocentres) | the input YAML |
+| Yield / basin count / top100 coverage / G–electronic-energy rank correlation | the recomputation in §9.3 |
+| Deviation from the historical values in this document | state explicitly "larger/smaller/consistent" and the likely cause |
 
-### 9.6 不要做的事
+### 9.6 What not to do
 
-- 不要拿 `--dry-run` 的 `skipped` 产物做科学结论（它们不是真实系综）；
-- 不要跨机器、跨 GPU 型号直接比较墙钟；成本只用于量级估算；
-- 不要把 `candidates.xyz` 的电子能与 `conformers.xyz` 的自由能混在一张表里排序；
-- 不要在未确认立体产率前把 `target_accepted` 调低——低产率物种应该失败，而不是
-  用少量帧硬做系综；
-- 不要用不同 `checkpoint_sha256` / `generation_config_sha256` 的产物互相对照
-  （manifest 会拒绝复用，人工比较也失去意义）。
+- Do not draw scientific conclusions from `--dry-run` `skipped` artifacts (they are not real ensembles);
+- Do not compare wall clocks directly across machines or GPU models; cost is only for order-of-magnitude estimates;
+- Do not rank the electronic energies of `candidates.xyz` and the free energies of `conformers.xyz` in one table;
+- Do not lower `target_accepted` before the stereo yield is confirmed — a low-yield species should
+  fail, not be forced into an ensemble from a handful of frames;
+- Do not compare artifacts with different `checkpoint_sha256` / `generation_config_sha256` against
+  each other (the manifest refuses reuse, and manual comparison loses meaning too).
 
 ---
 
-## 10 不可外推清单
+## 10 Non-extrapolation list
 
-1. **机器差异**：所有墙钟来自 1070 Ti + 20 物理核；换 CPU/GPU 后成本与并发拐点都会变。
-2. **数据分布**：13 个药物化学物种、含 Si/TBS 的分布外体系；不能外推到金属配合物、
-   多片段、强溶剂化体系。
-3. **小样本统计**：top100 覆盖率来自 150 帧的 `034_1`；盆地回收曲线来自两个物种；
-   这些是"设计依据"，不是"普适定律"。
-4. **口径差异**：`V5_L4_ELECTRONIC_ENERGY_CALIBER.md` 的绝对墙钟属于 CREST GFN-FF
-   口径，只能用于量级对照；不要与 AvgFlow 生成时间直接相加。
-5. **本项目尚未标定**：实现与端到端链路已通过离线套件和 `configs/smoke.yaml` 的真实
-   smoke（2-丁醇，非科学配置），但 13 物种覆盖度、top100 覆盖率等尚未在本项目复测；
-   本文所有数字在本项目语境下仍是历史证据（in progress）。
+1. **Machine differences**: all wall clocks come from a 1070 Ti + 20 physical cores; changing CPU/GPU changes both cost and the concurrency knee.
+2. **Data distribution**: 13 medicinal-chemistry species, including out-of-distribution Si/TBS
+   systems; cannot be extrapolated to metal complexes, multi-fragment or strongly solvated systems.
+3. **Small-sample statistics**: top100 coverage comes from 150 frames of `034_1`; basin-recovery
+   curves come from two species; these are "design evidence", not "universal laws".
+4. **Caliber differences**: the absolute wall clocks in `V5_L4_ELECTRONIC_ENERGY_CALIBER.md` belong
+   to the CREST GFN-FF caliber and are only valid for order-of-magnitude comparison; do not add
+   them directly to AvgFlow generation time.
+5. **This project is not yet calibrated**: the implementation and end-to-end pipeline have passed
+   the offline suite and the real smoke with `configs/smoke.yaml` (2-butanol, non-scientific
+   configuration), but 13-species coverage, top100 coverage and the like have not been re-measured
+   in this project; in this project's context every number in this document is still historical
+   evidence (in progress).

@@ -1,93 +1,93 @@
-# GPU 支持与兼容性
+# GPU Support and Compatibility
 
-本项目只有 **Stage A（构象生成）** 使用 GPU；Stage B（GFN2 精修 + 热化学）是纯 CPU。
-主环境（`avgconf`）刻意不安装 JAX，GPU 计算全部发生在 AvgFlow 自己的 venv 里，
-通过子进程 + 文件契约交互。因此「GPU 兼容性」在这套设计里被收敛成一个很小的问题：
-**怎么让 launcher 在目标机器上跑起来，并且失败时能给出明确原因。**
+> English | [简体中文](GPU.zh-CN.md)
 
-## 1. 运行时边界
+In this project only **Stage A (conformer generation)** uses the GPU; Stage B (GFN2 refinement + thermochemistry) is pure CPU.
+The main environment (`avgconf`) deliberately does not install JAX; all GPU computation happens inside AvgFlow's own venv,
+interacting through a subprocess + file contract. "GPU compatibility" therefore collapses into a small question in this design:
+**how to get the launcher running on the target machine, and to give a clear reason when it fails.**
+
+## 1. Runtime boundary
 
 ```text
-avgconf (主环境, 无 jax)
+avgconf (main environment, no jax)
    │  subprocess: <avgflow.python> scripts/avgflow_generate.py ...
    ▼
-AvgFlow venv (jax / jaxlib / flax)  ← 只在这一层存在 CUDA 兼容性问题
+AvgFlow venv (jax / jaxlib / flax)  ← CUDA compatibility issues exist only at this layer
    ▼
 GPU + AvgFlow 64M checkpoint
 ```
 
-- 主环境换 Python/驱动/CUDA 版本，不影响 GPU 路径；
-- launcher 崩了只返回退出码，主流程记为该分子 `failed`，不破坏同批其他分子；
-- 没有 GPU 的机器仍然可以 `avgconf search`（只要已有 `accepted.xyz`）。
+- Changing the main environment's Python/driver/CUDA version does not affect the GPU path;
+- A launcher crash only returns an exit code; the main flow records that molecule as `failed` and does not break the other molecules in the same batch;
+- A machine without a GPU can still run `avgconf search` (as long as `accepted.xyz` already exists).
 
-## 2. 已验证的参考栈
+## 2. Verified reference stack
 
-本机真实跑通（2026-12-09，见 [SMOKE.md](SMOKE.md)）：
+Actually run end-to-end on this machine (2026-12-09, see [SMOKE.md](SMOKE.md)):
 
-| 项 | 值 |
+| Item | Value |
 |---|---|
-| GPU | NVIDIA GeForce GTX 1070 Ti，8192 MiB |
-| 驱动 | 580.178.04（`nvidia-smi` 报告 CUDA 13.0） |
+| GPU | NVIDIA GeForce GTX 1070 Ti, 8192 MiB |
+| Driver | 580.178.04 (`nvidia-smi` reports CUDA 13.0) |
 | Python | 3.11 |
 | jax / jaxlib | 0.5.0 |
 | jax-cuda12-plugin / pjrt | 0.5.0 |
 | flax | 0.10.2 |
-| AvgFlow | 官方仓库 + 64M checkpoint（0.89 GiB） |
+| AvgFlow | official repository + 64M checkpoint (0.89 GiB) |
 
-jax 版本以 AvgFlow 官方 `env.yml` 为准；升/降 jax 时**主环境不需要跟着动**，只要
-`avgflow.python` 指向的 venv 里 `jax.default_backend() == "gpu"` 即可。
+The jax version follows AvgFlow's official `env.yml`; when upgrading/downgrading jax, **the main environment does not need to change with it** — as long as `jax.default_backend() == "gpu"` in the venv that `avgflow.python` points to.
 
-### 2.1 支持的 GPU 范围
+### 2.1 Supported GPU range
 
-本项目 pin 的 AvgFlow 环境使用 **CUDA 12 版 JAX**（`jax==0.5.0` +
-`jax-cuda12-plugin==0.5.0`）。按 JAX 官方支持矩阵，CUDA 12 wheels 支持
-**SM 5.2（Maxwell）及更新**的 NVIDIA GPU：
+The AvgFlow environment pinned by this project uses **CUDA-12 JAX** (`jax==0.5.0` +
+`jax-cuda12-plugin==0.5.0`). Per the official JAX support matrix, the CUDA-12 wheels support
+NVIDIA GPUs of **SM 5.2 (Maxwell) and newer**:
 
-| 项 | 支持范围 | 说明 |
+| Item | Supported range | Notes |
 |---|---|---|
-| 厂商 | **NVIDIA** | AvgFlow 参考栈是 CUDA；AMD ROCm / Apple MPS / Intel oneAPI 不属于本项目支持路径 |
-| 计算能力（SM） | **5.2 及以上**（CUDA 12 JAX） | Maxwell 5.x、Pascal 6.x、Volta 7.0、Turing 7.5、Ampere 8.x、Ada 8.9、Hopper 9.0；本机 Pascal 6.1 实测通过 |
-| 驱动（Linux） | **≥ 525** | 本机 580.178.04；CUDA 13 版 JAX 才要求 ≥ 580，本项目不用 |
-| 显存 | **≥ 8 GiB 推荐**（batch 64、≤68 原子实测） | 更小显存可降 `avgflow.batch_size`；OOM 自动 64→32→16 |
-| 系统 | **Linux x86_64** | 主环境与 launcher 均按 Linux 验证；WSL2 / aarch64 未验证 |
-| 未验证 | **Blackwell（SM 10.x / 12.x）等新架构** | jax 0.5.0 时代的 wheels 未包含这些 cubin；以 `jax.devices()` + 一次 smoke 为准 |
+| Vendor | **NVIDIA** | The AvgFlow reference stack is CUDA; AMD ROCm / Apple MPS / Intel oneAPI are not supported paths for this project |
+| Compute capability (SM) | **≥ 5.2** (CUDA-12 JAX) | Maxwell 5.x, Pascal 6.x, Volta 7.0, Turing 7.5, Ampere 8.x, Ada 8.9, Hopper 9.0; Pascal 6.1 verified on this machine |
+| Driver (Linux) | **≥ 525** | 580.178.04 on this machine; only CUDA-13 JAX requires ≥ 580, which this project does not use |
+| VRAM | **≥ 8 GiB recommended** (batch 64, ≤68 atoms measured) | For smaller VRAM, lower `avgflow.batch_size`; OOM falls back 64→32→16 automatically |
+| OS | **Linux x86_64** | Both the main environment and the launcher are verified on Linux; WSL2 / aarch64 unverified |
+| Unverified | **New architectures such as Blackwell (SM 10.x / 12.x)** | The jax 0.5.0-era wheels do not include these cubins; defer to `jax.devices()` + one smoke run |
 
-注意：GPU 只影响 Stage A 的**速度**，不影响构象的化学正确性；Stage B 可以在无 GPU
-的机器上完成。GPU 型号/驱动/显存会写入 `generation_manifest.json` 的 `gpu` 字段，
-便于复现时判断数据来自哪类硬件。
+Note: the GPU only affects the **speed** of Stage A, not the chemical correctness of the conformers; Stage B can be completed on a machine without a GPU. GPU model/driver/VRAM are written into the `gpu` field of `generation_manifest.json`, so that reproduction can tell which class of hardware the data came from.
 
-## 3. 新机器接入步骤
+## 3. New machine setup steps
 
 ```bash
-# 0) 本项目（主环境，无 jax）
+# 0) This project (main environment, no jax) — conda recommended
 git clone <this-repo> AvgFlowConfSearch && cd AvgFlowConfSearch
+conda env create -f environment.yml && conda activate avgconf
 python -m pip install -e ".[dev]"
 
-# 1) AvgFlow 官方仓库（按它自己的 README/env.yml 建环境）
+# 1) AvgFlow official repository (build its environment per its own README/env.yml)
 git clone https://github.com/NVIDIA/avgflow.git /data/avgflow
-#    参考环境：python 3.11 + jax==0.5.0 + jax-cuda12-plugin==0.5.0 + flax==0.10.2
-#    检查 GPU 可见：
+#    Reference environment: python 3.11 + jax==0.5.0 + jax-cuda12-plugin==0.5.0 + flax==0.10.2
+#    Check GPU visibility:
 /data/envs/avgflow/bin/python -c "import jax; print(jax.devices())"
 
-# 2) 下载 64M checkpoint（NVIDIA Open Model License，不随仓库分发）
+# 2) Download the 64M checkpoint (NVIDIA Open Model License, not distributed with the repository)
 #    https://catalog.ngc.nvidia.com/orgs/nvidia/teams/clara/resources/avgflow_64m_ckpt
-#    放到 /data/avgflow/checkpoints/avgflow_64m.pkl
+#    Put it at /data/avgflow/checkpoints/avgflow_64m.pkl
 
-# 3) 配置本机路径
+# 3) Configure machine paths
 cp configs/local.example.yaml configs/local.yaml
 $EDITOR configs/local.yaml
 
-# 4) 自检：应显示 GPU 型号/驱动、jax backend 与 devices
+# 4) Self-check: should show GPU model/driver, jax backend and devices
 avgconf --config configs/local.yaml doctor
 
-# 5) 小样本真实链路（约 1 分钟，非科学配置）
+# 5) Real small-sample pipeline (~1 minute, non-scientific configuration)
 avgconf --config configs/local.yaml --config configs/smoke.yaml \
   generate --smiles 'C[C@H](O)CC' --molecule-id butanol --out /tmp/avgconf_smoke
 avgconf --config configs/local.yaml --config configs/smoke.yaml \
   search --out /tmp/avgconf_smoke
 ```
 
-`doctor` 的输出会包含：
+`doctor` output includes:
 
 ```text
 [OK] gpu.nvidia-smi   NVIDIA GeForce GTX 1070 Ti, 580.178.04, 8192 MiB
@@ -96,12 +96,12 @@ avgconf --config configs/local.yaml --config configs/smoke.yaml \
 [OK] gpu.jax          0.5.0 backend=gpu devices=cuda:0
 ```
 
-GPU 型号、驱动、`jax.devices()` 也会写进 `generation_manifest.json` 的 `gpu` /
-`jax_devices` 字段，方便复现时回溯。
+The GPU model, driver and `jax.devices()` are also written into the `gpu` /
+`jax_devices` fields of `generation_manifest.json`, for traceability during reproduction.
 
-## 4. 显存与 batch
+## 4. VRAM and batch
 
-`generation.batch_size` 是采样吞吐旋钮，不影响科学口径；OOM 时 launcher 自动降级：
+`generation.batch_size` is a sampling-throughput knob and does not affect the scientific caliber; on OOM the launcher falls back automatically:
 
 ```yaml
 avgflow:
@@ -109,69 +109,67 @@ avgflow:
   batch_fallbacks: [32, 16]
 ```
 
-| 显存 | 建议 | 说明 |
+| VRAM | Suggestion | Notes |
 |---|---|---|
-| 8 GiB | `batch_size: 64`（默认） | 本机实测 68 原子以内可用；OOM 自动降 32/16 |
-| 12–16 GiB | 可试 `batch_size: 128` | 未实测；以一次 smoke 为准，留意 manifest 记录的 `batch_size` |
-| < 8 GiB | 降 `batch_size` 并保留 fallbacks | 仍 OOM 则 job `failed`（exit 11），不会产出坏资产 |
+| 8 GiB | `batch_size: 64` (default) | measured on this machine, usable up to 68 atoms; OOM drops to 32/16 automatically |
+| 12–16 GiB | `batch_size: 128` can be tried | not measured; defer to one smoke run and watch the `batch_size` recorded in the manifest |
+| < 8 GiB | lower `batch_size` and keep the fallbacks | if it still OOMs the job `failed` (exit 11) and no bad asset is produced |
 
-注意：batch 大小会改变浮点结合顺序，**不保证逐位一致**；验收用能量容差
-（同种子两次跑约 1e-5 Eh 量级差异）。
+Note: batch size changes the floating-point reduction order, and **bitwise consistency is not guaranteed**; acceptance uses energy tolerance (two runs with the same seed differ by about 1e-5 Eh).
 
-## 5. 多卡与集群
+## 5. Multi-GPU and clusters
 
-**多卡**：没有进程内多卡切分。按卡分 run root 并行即可：
+**Multi-GPU**: there is no in-process multi-GPU partitioning. Partition run roots per GPU and run them in parallel:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 avgconf --config configs/local.yaml run --input mols.yaml --out runs/gpu0 --class gpu &
 CUDA_VISIBLE_DEVICES=1 avgconf --config configs/local.yaml run --input mols.yaml --out runs/gpu1 --class gpu &
 wait
-# 然后把 runs/gpu0、runs/gpu1 的 00_generate 资产分别交给 CPU 节点 search
+# then hand the 00_generate assets from runs/gpu0 and runs/gpu1 to CPU nodes for search
 ```
 
-每个 run root 有自己的 `.avgflow_gpu.lock`，因此不同 run root 可以同时生成；
-同一个 run root 同一时刻只允许一个生成进程。
+Each run root has its own `.avgflow_gpu.lock`, so different run roots can generate at the same time;
+one run root allows only one generation process at any moment.
 
-**双节点**：
+**Two nodes**:
 
 ```bash
-# GPU 节点
+# GPU node
 avgconf --config configs/local.yaml run --input mols.yaml --out /shared/run --class gpu
-# CPU 节点（生成 manifest 是完成提交点；未完成的分子记为 waiting）
+# CPU node (the generation manifest is the completion commit point; unfinished molecules are recorded as waiting)
 avgconf --config configs/local.yaml run --input mols.yaml --out /shared/run --class cpu
 ```
 
-共享盘上 `flock` 的语义取决于文件系统：NFS 上不可靠时，让生成阶段落在本地盘，
-或保证同一 run root 只有一个生成进程。
+On shared disks the semantics of `flock` depend on the filesystem: when it is unreliable on NFS, keep the generation stage on local disk, or ensure that a run root has only one generation process.
 
-## 6. 退出码与排查
+## 6. Exit codes and troubleshooting
 
-| 退出码 | `failure_type` | 含义 | 排查 |
+| Exit code | `failure_type` | Meaning | Troubleshooting |
 |---:|---|---|---|
-| 10 | `avgflow_10:no_gpu` | launcher 看不到 CUDA 后端 | `avgflow.python -c "import jax; print(jax.default_backend())"`；检查驱动/jaxlib |
-| 11 | `avgflow_11:oom` / `gpu_busy` | OOM、超时、锁被占、launcher 崩溃 | 降 `batch_size`；看 `avgflow.log`；确认没有第二个生成进程 |
-| 12 | `avgflow_12:atom_limit` | 原子数/element/stereo 预检失败 | 看 `failure_type`；`natoms < 100` 是硬限制 |
-| 13 | `avgflow_13:checkpoint` | checkpoint/配置路径或哈希问题 | 核对 `avgflow.checkpoint` 与文件 |
-| 14 | `avgflow_14:low_stereo_yield` | 到 raw 上限仍不足 `target_accepted` | 看 `n_accepted/n_frames` 与 `stereo.jsonl` |
+| 10 | `avgflow_10:no_gpu` | the launcher cannot see the CUDA backend | `avgflow.python -c "import jax; print(jax.default_backend())"`; check driver/jaxlib |
+| 11 | `avgflow_11:oom` / `gpu_busy` | OOM, timeout, lock held, launcher crash | lower `batch_size`; check `avgflow.log`; confirm there is no second generation process |
+| 12 | `avgflow_12:atom_limit` | atom-count/element/stereo preflight failure | check `failure_type`; `natoms < 100` is a hard limit |
+| 13 | `avgflow_13:checkpoint` | checkpoint/config path or hash problem | verify `avgflow.checkpoint` and the file |
+| 14 | `avgflow_14:low_stereo_yield` | still short of `target_accepted` at the raw cap | check `n_accepted/n_frames` and `stereo.jsonl` |
 
-常见现象：
+Common symptoms:
 
-- **首轮很慢（约 20 s 无输出）**：JAX 按原子数编译，每个新 `nat` 一次；
-  同 `nat` 的后续物种复用编译结果。属于正常现象。
-- **`Terms are not compatible with solver!`**：通常是原子数或 padding 问题；
-  本项目预检在 ≥100 原子时直接失败（exit 12），不会走到 diffrax。
-- **`RESOURCE_EXHAUSTED`**：显存不足，观察 manifest 里的 `batch_size` 是否已降级。
-- **`gpu_busy`**：同一 run root 已有生成进程；等它结束或用新的 `--out`。
-- **jax 报 CUDA/cuDNN 版本不匹配**：只影响 AvgFlow venv；按其 `env.yml` 重装
-  `jax-cuda12-plugin` 对应版本，主环境无需重装。
+- **First round is slow (~20 s with no output)**: JAX compiles per atom count, once for each new `nat`;
+  later species with the same `nat` reuse the compilation. This is normal.
+- **`Terms are not compatible with solver!`**: usually an atom-count or padding issue;
+  this project's preflight fails outright at ≥100 atoms (exit 12) and never reaches diffrax.
+- **`RESOURCE_EXHAUSTED`**: insufficient VRAM; check whether `batch_size` in the manifest has already fallen back.
+- **`gpu_busy`**: a generation process already exists for the same run root; wait for it to finish or use a new `--out`.
+- **jax reports a CUDA/cuDNN version mismatch**: only affects the AvgFlow venv; reinstall the matching
+  `jax-cuda12-plugin` version per its `env.yml`; the main environment does not need reinstalling.
 
-## 7. 明确不支持
+## 7. Explicitly unsupported
 
-| 场景 | 状态 |
+| Scenario | Status |
 |---|---|
-| AMD / ROCm | 不支持（AvgFlow 官方栈是 CUDA） |
-| Apple MPS | 不支持 |
-| CPU 生产生成 | 不支持：约 26 s/构象，只适合 1–2 帧 sanity check（`avgflow.device: cpu`） |
-| 进程内多卡 | 不支持；用独立 run root + `CUDA_VISIBLE_DEVICES` |
-| ≥100 原子 | 硬拒绝（AvgFlow 的 ARPACK 分支不可复现） |
-| 没有 GPU 的精修 | 支持：`avgconf search` 是纯 CPU |
+| AMD / ROCm | Not supported (the official AvgFlow stack is CUDA) |
+| Apple MPS | Not supported |
+| CPU production generation | Not supported: ~26 s/conformer, suitable only for 1–2 frame sanity checks (`avgflow.device: cpu`) |
+| In-process multi-GPU | Not supported; use separate run roots + `CUDA_VISIBLE_DEVICES` |
+| ≥100 atoms | Hard rejection (AvgFlow's ARPACK branch is not reproducible) |
+| Refinement without a GPU | Supported: `avgconf search` is pure CPU |

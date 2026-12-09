@@ -27,8 +27,13 @@ development or CI — the offline suite mocks every backend.
 ```bash
 git clone <this-repo> AvgFlowConfSearch
 cd AvgFlowConfSearch
+conda env create -f environment.yml      # recommended: RDKit from conda-forge
+conda activate avgconf
 python -m pip install -e ".[dev]"
 ```
+
+If conda is unavailable:
+`python -m venv .venv && . .venv/bin/activate && python -m pip install -r requirements.txt && python -m pip install -e ".[dev]"`.
 
 Runtime dependencies are `numpy`, `rdkit` and `pyyaml`; `.[dev]` adds `pytest`.
 The main environment deliberately does not install JAX/Flax: GPU computation
