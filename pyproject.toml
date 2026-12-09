@@ -5,10 +5,33 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "avgconf"
 version = "0.1.0"
-description = "Standalone AvgFlow conformer-search workflow: GPU generation + xTB/ORCA refinement"
+description = "Standalone AvgFlow conformer search: GPU generation + GFN2/HF-3c/mRRHO refinement"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
+authors = [{ name = "KE XIENING" }]
+keywords = [
+    "conformer-search",
+    "conformer-generation",
+    "computational-chemistry",
+    "avgflow",
+    "xtb",
+    "gfn2",
+    "orca",
+    "hf-3c",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Chemistry",
+    "Typing :: Typed",
+]
 dependencies = [
     "numpy>=1.24",
     "rdkit>=2023.09",
@@ -21,8 +44,14 @@ dev = ["pytest>=8.0"]
 [project.scripts]
 avgconf = "avgconf.cli:main"
 
+[project.urls]
+Repository = "https://github.com/XieningKe1/AvgFlowConfSearch"
+Issues = "https://github.com/XieningKe1/AvgFlowConfSearch/issues"
+Changelog = "https://github.com/XieningKe1/AvgFlowConfSearch/blob/main/CHANGELOG.md"
+
 [tool.setuptools]
 packages = ["avgconf", "avgconf.qc"]
+license-files = ["LICENSE", "NOTICE", "THIRD_PARTY.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

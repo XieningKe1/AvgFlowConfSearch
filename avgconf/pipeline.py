@@ -213,7 +213,7 @@ def run_batch(
     dry_run: bool = False,
     recompute: str = "none",
     limit: int | None = None,
-    config_path: Path | str | None = None,
+    config_path: Path | str | Sequence[Path | str] | None = None,
 ) -> list[MoleculeRun]:
     """Run the requested stages for every molecule, isolating failures."""
 
@@ -241,7 +241,7 @@ def run_batch(
         "project": config.project,
         "created": started,
         "finished": None,
-        "config_path": str(config_path) if config_path is not None else None,
+        "config_path": _config_paths_value(config_path),
         "config_sha256": hash_json(config.as_dict()),
         "stage_class": stage,
         "dry_run": bool(dry_run),
@@ -458,3 +458,15 @@ def _flush_manifest(
 # ``run_batch`` builds the final manifest from live runs; the flush helper is
 # only used for incremental progress writes before the first run finishes.
 __all__ += ["load_molecules"]
+
+
+def _config_paths_value(
+    config_path: Path | str | Sequence[Path | str] | None,
+) -> str | list[str] | None:
+    """Serialize the (possibly repeated) --config value for the run manifest."""
+
+    if config_path is None:
+        return None
+    if isinstance(config_path, (str, Path)):
+        return str(config_path)
+    return [str(item) for item in config_path]

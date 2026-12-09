@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from avgconf.config import ConfigError, load_config
+from avgconf.config import ConfigError, load_config, load_configs
 
 
 def _write(path: Path, payload: dict) -> Path:
@@ -117,3 +117,36 @@ def test_config_round_trips_through_dict() -> None:
     payload = config.as_dict()
     assert payload["search"]["retention_rule"] == "free_energy_only"
     assert payload["generation"]["target_accepted"] == 256
+
+
+def test_repeated_configs_merge_left_to_right(tmp_path: Path) -> None:
+    first = _write(
+        tmp_path / "first.yaml",
+        {
+            "avgflow": {"repo": "/data/avgflow"},
+            "search": {"retention": {"energy_window_kcal": 8.0}},
+        },
+    )
+    second = _write(
+        tmp_path / "second.yaml",
+        {
+            "search": {"retention": {"energy_window_kcal": 10.0}},
+            "generation": {"target_accepted": 32},
+        },
+    )
+    config = load_configs([first, second])
+    # later file wins on the conflicting scalar
+    assert config.search.retention.energy_window_kcal == 10.0
+    # earlier file's unrelated key survives
+    assert config.avgflow.repo == Path("/data/avgflow")
+    # later file's new key is applied
+    assert config.generation.target_accepted == 32
+
+
+def test_default_config_has_no_machine_paths() -> None:
+    config = load_config()
+    assert config.avgflow.repo is None
+    assert config.avgflow.python is None
+    assert config.avgflow.checkpoint is None
+    assert config.xtb.binary is None
+    assert config.orca.binary is None

@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from avgconf import __version__
-from avgconf.config import Config, ConfigError, load_config
+from avgconf.config import Config, ConfigError, load_configs
 from avgconf.doctor import checks_as_dict, format_checks, run_checks
 from avgconf.errors import ConfSearchError
 from avgconf.molecule import (
@@ -48,9 +48,13 @@ def _add_common(parser: argparse.ArgumentParser, *, suppressed: bool) -> None:
     default = argparse.SUPPRESS if suppressed else None
     parser.add_argument(
         "--config",
+        action="append",
         default=default,
         metavar="FILE",
-        help="configuration file deep-merged over configs/default.yaml",
+        help=(
+            "configuration file deep-merged over configs/default.yaml; may be "
+            "repeated, later files win"
+        ),
     )
     parser.add_argument(
         "-v",
@@ -190,8 +194,17 @@ def _load_input(args: argparse.Namespace) -> list[MoleculeSpec]:
     return load_molecules(Path(path))
 
 
+def _config_paths(args: argparse.Namespace) -> list[str] | None:
+    value = getattr(args, "config", None)
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)):
+        return [str(item) for item in value]
+    return [str(value)]
+
+
 def _load_config(args: argparse.Namespace) -> Config:
-    return load_config(getattr(args, "config", None))
+    return load_configs(_config_paths(args))
 
 
 def _configure_logging(verbose: bool) -> None:
@@ -237,7 +250,7 @@ def _handle_run(args: argparse.Namespace) -> int:
         dry_run=bool(args.dry_run),
         recompute=str(args.recompute),
         limit=args.limit,
-        config_path=getattr(args, "config", None),
+        config_path=_config_paths(args),
     )
     code = _exit_code_for_status([run.status for run in runs])
     if args.json:
@@ -269,7 +282,7 @@ def _handle_generate(args: argparse.Namespace) -> int:
         dry_run=bool(args.dry_run),
         recompute=str(args.recompute),
         limit=args.limit,
-        config_path=getattr(args, "config", None),
+        config_path=_config_paths(args),
     )
     return _finish_batch(args, runs)
 
@@ -362,7 +375,7 @@ def _handle_search(args: argparse.Namespace) -> int:
         stage_class="cpu",
         dry_run=bool(args.dry_run),
         recompute=str(args.recompute),
-        config_path=getattr(args, "config", None),
+        config_path=_config_paths(args),
     )
     return _finish_batch(args, runs)
 
@@ -420,7 +433,7 @@ def _handle_doctor(args: argparse.Namespace) -> int:
     checks = run_checks(config)
     if args.json:
         payload = checks_as_dict(checks)
-        payload["config"] = str(getattr(args, "config", None) or "")
+        payload["config"] = _config_paths(args) or []
         print(json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True))
         return 0 if payload["ok"] else 1
     print(format_checks(checks))

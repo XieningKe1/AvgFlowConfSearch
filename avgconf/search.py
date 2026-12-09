@@ -258,6 +258,8 @@ def _generator_evidence(
         "engine": "avgflow",
         "model": str(manifest.get("model") or "avgflow_64m"),
         "device": str(manifest.get("device") or "gpu"),
+        "jax_devices": manifest.get("jax_devices"),
+        "gpu": manifest.get("gpu"),
         "checkpoint_sha256": manifest.get("checkpoint_sha256"),
         "generation_config_sha256": manifest.get("generation_config_sha256"),
         "n_seeds_raw": _int(manifest.get("n_frames"), 0),

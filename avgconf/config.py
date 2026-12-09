@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import yaml
 
@@ -20,6 +20,7 @@ __all__ = [
     "Config",
     "ConfigError",
     "load_config",
+    "load_configs",
     "DEFAULT_CONFIG_PATH",
 ]
 
@@ -449,31 +450,36 @@ def _validate(config: Config) -> None:
         raise ConfigError("avgflow.max_atoms_exclusive must be >= 2")
 
 
-def load_config(path: Path | str | None = None) -> Config:
-    """Load defaults, deep-merge an optional user config, and validate."""
+def _read_mapping(path: Path) -> dict[str, Any]:
+    path = Path(os.path.expandvars(os.path.expanduser(str(path))))
+    if not path.is_file():
+        raise ConfigError(f"config file not found: {path}")
+    try:
+        payload = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"cannot parse {path}: {exc}") from exc
+    if not isinstance(payload, Mapping):
+        raise ConfigError(f"{path} must contain a mapping")
+    return dict(payload)
+
+
+def load_configs(paths: Sequence[Path | str] | None = None) -> Config:
+    """Load ``configs/default.yaml`` and deep-merge user files left to right.
+
+    Later files win on scalar keys; mappings merge recursively.  This is what
+    makes ``--config configs/local.yaml --config configs/smoke.yaml`` express
+    "my machine's paths, then the smoke-test overrides" without duplicating
+    either file.
+    """
 
     defaults_path = DEFAULT_CONFIG_PATH
     if not defaults_path.is_file():
         raise ConfigError(f"default config not found: {defaults_path}")
-    try:
-        base = yaml.safe_load(defaults_path.read_text(encoding="utf-8")) or {}
-    except (OSError, ValueError) as exc:
-        raise ConfigError(f"cannot parse {defaults_path}: {exc}") from exc
-    if not isinstance(base, Mapping):
-        raise ConfigError(f"{defaults_path} must contain a mapping")
-
-    merged: dict[str, Any] = dict(base)
-    if path is not None:
-        user_path = Path(os.path.expandvars(os.path.expanduser(str(path))))
-        if not user_path.is_file():
-            raise ConfigError(f"config file not found: {user_path}")
-        try:
-            user = yaml.safe_load(user_path.read_text(encoding="utf-8")) or {}
-        except (OSError, ValueError) as exc:
-            raise ConfigError(f"cannot parse {user_path}: {exc}") from exc
-        if not isinstance(user, Mapping):
-            raise ConfigError(f"{user_path} must contain a mapping")
-        merged = _deep_merge(merged, user)
+    merged: dict[str, Any] = _read_mapping(defaults_path)
+    for path in paths or ():
+        if path is None or str(path).strip() == "":
+            continue
+        merged = _deep_merge(merged, _read_mapping(Path(str(path))))
 
     config = Config(
         project=str(merged.get("project") or "avgflow-conformer-search"),
@@ -487,3 +493,9 @@ def load_config(path: Path | str | None = None) -> Config:
     )
     _validate(config)
     return config
+
+
+def load_config(path: Path | str | None = None) -> Config:
+    """Load defaults and one optional user config (thin wrapper)."""
+
+    return load_configs([path] if path is not None else [])

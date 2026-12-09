@@ -1,9 +1,10 @@
 # AvgFlow conformer-search workflow -- default configuration
 #
-# Every path below is machine-local (this workstation, 2026-12).  Override any
-# subset with `avgconf ... --config configs/local.yaml`; user files are
-# deep-merged over these defaults, so a local override only needs the keys it
-# changes.  Environment variables and `~` are expanded in path values.
+# Engine paths are deliberately EMPTY here: this file is the public template.
+# Copy configs/local.example.yaml to configs/local.yaml, fill in your own
+# absolute paths, and pass it with `--config configs/local.yaml` (the flag may
+# be repeated; later files win).  Environment variables and `~` are expanded
+# in path values.  `avgconf doctor` fails loudly until the required paths exist.
 #
 # Physics-level invariants are validated on load, not at run time:
 #   * retention_rule=free_energy_only requires the thermochemistry layer;
@@ -18,10 +19,10 @@ project: avgflow-conformer-search
 # ---------------------------------------------------------------------------
 avgflow:
   enabled: true
-  repo: /home/xieningke/RPH/.ds_scratch/avgflow          # official checkout
-  python: /home/xieningke/RPH/.ds_scratch/envs/avgflow/bin/python
-  checkpoint: /home/xieningke/RPH/.ds_scratch/avgflow/checkpoints/avgflow_64m.pkl
-  generation_config: /home/xieningke/RPH/.ds_scratch/avgflow/config/generation_config/avgflow_64m_gen.yaml
+  repo: ""                        # AvgFlow official checkout
+  python: ""                      # python of the AvgFlow venv (jax/flax)
+  checkpoint: ""                  # avgflow_64m.pkl from NGC (never committed)
+  generation_config: ""           # avgflow_64m_gen.yaml from the checkout
   device: gpu                     # gpu | cpu (cpu only for tiny sanity runs)
   batch_size: 64
   batch_fallbacks: [32, 16]
@@ -36,12 +37,12 @@ avgflow:
 # Refinement engines
 # ---------------------------------------------------------------------------
 xtb:
-  binary: /opt/xtb-6.7.1/bin/xtb
+  binary: ""                      # xTB 6.x executable
   env: {}
 
 orca:
-  binary: /opt/orca-6.1.1/orca
-  ld_library_path: /opt/orca-6.1.1
+  binary: ""                      # ORCA 6.x executable (free-energy caliber only)
+  ld_library_path: ""             # directory containing libmpi/liborca_*
   env: {}
 
 resources:

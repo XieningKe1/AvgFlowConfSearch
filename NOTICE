@@ -1,0 +1,29 @@
+AvgFlowConfSearch
+=================
+
+This project is a standalone extraction of the AvgFlow conformer-search
+workflow designed in ReactionProfileHunter (RPH), V5 stage 1, level L4.
+Maintained by KE XIENING.
+
+Upstream: ReactionProfileHunter (RPH)
+  https://github.com/PengYangchao0808/ReactionProfileHunter
+  License: MIT, Copyright (c) 2026 Peng Yangchao
+
+Derived source files (behaviour preserved, RPH/V5 planning layers removed):
+  rph_core/utils/avgflow_interface.py      -> avgconf/preflight.py, avgconf/generate.py
+  scripts/v5/avgflow_generate.py           -> scripts/avgflow_generate.py
+  rph_core/utils/stereo_filter.py          -> avgconf/stereo.py
+  rph_core/utils/conformer_ensemble.py     -> avgconf/ensemble.py
+  rph_core/utils/thermo_ensemble.py        -> avgconf/thermo.py
+  rph_core/utils/xtb_runner.py,
+  rph_core/steps/conformer_search/xtb_thermo.py -> avgconf/qc/xtb.py
+  rph_core/utils/orca_interface.py         -> avgconf/qc/orca.py
+  rph_core/v5/planning/conformer/refine.py  -> avgconf/search.py
+  tests/test_v5_*.py                       -> tests/test_*.py (ported parity tests)
+
+The workflow design documents under docs/ are new text; measured numbers in
+docs/CALIBRATION.md and docs/WORKFLOW.md originate from calibration runs of the
+upstream project and are attributed there.
+
+External software is NOT bundled with this project and remains under its own
+license; see THIRD_PARTY.md.

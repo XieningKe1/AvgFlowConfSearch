@@ -5,9 +5,10 @@
 # frames, 3 retained basins) are far below the production caliber (256 / 20)
 # and must never be used to produce data.
 #
-#   avgconf generate --smiles 'C[C@H](O)CC' --molecule-id butanol \
-#       --out /tmp/avgconf_smoke --config configs/smoke.yaml
-#   avgconf search --out /tmp/avgconf_smoke --config configs/smoke.yaml
+#   avgconf --config configs/local.yaml --config configs/smoke.yaml \
+#       generate --smiles 'C[C@H](O)CC' --molecule-id butanol --out /tmp/avgconf_smoke
+#   avgconf --config configs/local.yaml --config configs/smoke.yaml \
+#       search --out /tmp/avgconf_smoke
 
 generation:
   target_accepted: 8

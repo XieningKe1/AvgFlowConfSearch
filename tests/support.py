@@ -145,6 +145,14 @@ def small_config(
     """Default config with test-sized gates and mocked-friendly workers."""
 
     config = load_config()
+    # QC backends are mocked in tests, but the runners require a configured
+    # binary path before they dispatch.  Any executable path works.
+    engine = Path("/usr/bin/true")
+    config = replace(
+        config,
+        xtb=replace(config.xtb, binary=engine),
+        orca=replace(config.orca, binary=engine),
+    )
     search = replace(
         config.search,
         retention_rule=retention_rule,

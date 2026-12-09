@@ -1,0 +1,27 @@
+# Copy this file to configs/local.yaml and fill in your machine's paths.
+# configs/local.yaml is gitignored; configs/default.yaml keeps public defaults.
+#
+# Usage (the flag may be repeated; files are deep-merged left to right):
+#   avgconf --config configs/local.yaml doctor
+#   avgconf --config configs/local.yaml --config configs/smoke.yaml run ...
+#
+# Every path supports "~" and environment-variable expansion, e.g.
+#   checkpoint: $HOME/avgflow/checkpoints/avgflow_64m.pkl
+
+avgflow:
+  repo: /data/avgflow                         # AvgFlow official checkout
+  python: /data/envs/avgflow/bin/python       # venv with jax/flax (see docs/GPU.md)
+  checkpoint: /data/avgflow/checkpoints/avgflow_64m.pkl
+  generation_config: /data/avgflow/config/generation_config/avgflow_64m_gen.yaml
+
+  # Optional per-machine sampling knobs:
+  # device: gpu                # gpu | cpu (cpu only for tiny sanity runs)
+  # batch_size: 64             # lower on < 8 GiB cards; OOM falls back to 32/16
+  # timeout_seconds: 10800
+
+xtb:
+  binary: /data/xtb/bin/xtb                   # e.g. /opt/xtb-6.7.1/bin/xtb
+
+orca:
+  binary: /data/orca/orca                     # e.g. /opt/orca-6.1.1/orca
+  ld_library_path: /data/orca                 # e.g. /opt/orca-6.1.1

@@ -37,8 +37,9 @@ all required checks passed
 分子：2-丁醇 `C[C@H](O)CC`（15 原子，1 个手性中心）。
 
 ```bash
-avgconf generate --smiles 'C[C@H](O)CC' --molecule-id butanol \
-  --out /tmp/avgconf_smoke --config configs/smoke.yaml -v
+avgconf --config configs/local.yaml --config configs/smoke.yaml \
+  generate --smiles 'C[C@H](O)CC' --molecule-id butanol \
+  --out /tmp/avgconf_smoke -v
 ```
 
 | 指标 | 值 |
@@ -50,12 +51,15 @@ avgconf generate --smiles 'C[C@H](O)CC' --molecule-id butanol \
 | 产物 | `raw.xyz`、`accepted.xyz`、`stereo.jsonl`、`generation_manifest.json`、`decision.json`、`avgflow.log` |
 
 `generation_manifest.json` 记录了 checkpoint sha256、generation-config sha256、
-`job_seed`/`np_seed`、逐轮 manifest、`raw_sha256`/`accepted_sha256` 与 `complete=true`。
+`job_seed`/`np_seed`、逐轮 manifest、`raw_sha256`/`accepted_sha256` 与 `complete=true`；
+同时记录 GPU provenance（`gpu.devices`：型号/驱动/显存，`jax_devices`：如 `cuda:0`），
+并随 `search_manifest.json` 的 `generator` 块向下游透传。
 
 ## 2. CPU 精修（真实 GFN2 + HF-3c + mRRHO）
 
 ```bash
-avgconf search --out /tmp/avgconf_smoke --config configs/smoke.yaml -v
+avgconf --config configs/local.yaml --config configs/smoke.yaml \
+  search --out /tmp/avgconf_smoke -v
 ```
 
 | 指标 | 值 |
@@ -105,8 +109,8 @@ ethanol  partial  complete  64  64  low_yield  failed  0  skipped
 **预检失败的单分子隔离**：`CC(F)Cl` 有未指定手性中心：
 
 ```bash
-avgconf generate --smiles 'CC(F)Cl' --molecule-id bad --out /tmp/avgconf_bad \
-  --config configs/smoke.yaml
+avgconf --config configs/local.yaml --config configs/smoke.yaml \
+  generate --smiles 'CC(F)Cl' --molecule-id bad --out /tmp/avgconf_bad
 # exit=1；run_manifest 与 molecule_summary 均写入 failed 条目；
 # failure_type=stereo_unspecified_stereocentre；同批其他分子继续执行
 ```
@@ -130,7 +134,7 @@ AVGCONF_RUN_QC=1 pytest -q -m qc   # 3 passed
 
 ```bash
 pytest -q
-# 202 passed, 3 skipped in 4.6 s
+# 205 passed, 3 skipped in ~5 s
 ```
 
 3 个 skip 是标记为 `@pytest.mark.qc` 的真实后端测试（默认跳过，`AVGCONF_RUN_QC=1`
@@ -144,9 +148,11 @@ avgconf doctor
 
 # 1) 真实全链路（smoke 口径）
 rm -rf /tmp/avgconf_smoke
-avgconf generate --smiles 'C[C@H](O)CC' --molecule-id butanol \
-  --out /tmp/avgconf_smoke --config configs/smoke.yaml -v
-avgconf search --out /tmp/avgconf_smoke --config configs/smoke.yaml -v
+avgconf --config configs/local.yaml --config configs/smoke.yaml \
+  generate --smiles 'C[C@H](O)CC' --molecule-id butanol \
+  --out /tmp/avgconf_smoke -v
+avgconf --config configs/local.yaml --config configs/smoke.yaml \
+  search --out /tmp/avgconf_smoke -v
 avgconf status --out /tmp/avgconf_smoke
 avgconf report --out /tmp/avgconf_smoke --format md
 

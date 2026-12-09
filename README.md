@@ -1,160 +1,242 @@
 # AvgFlowConfSearch
 
-从 RPH V5-L4 抽出的**独立构象搜索项目**：AvgFlow 64M（GPU）生成构象种子，xTB
-GFN2 精修，ORCA HF-3c + xTB mRRHO 计算自由能，产出按 `G` 排序的构象系综。
+**GPU-generated conformer ensembles with GFN2-xTB / HF-3c free energies.**
 
-它取代的是"构象搜索"这一步，不是能量计算：生成模型只给几何，能量与排序全部由
-xTB/ORCA 层完成。项目不依赖 RPH 的规划层、账本、资产契约或特征层，只保留两阶段
-流水线所需的最小实现。
+English | [简体中文](README.zh-CN.md)
 
-> **状态**：实现完成（2026-12-09），接口契约见 `docs/CONTRACTS.md`；离线测试套件与
-> 真实 GPU/xTB/ORCA smoke 均通过，命令细节以 `avgconf <cmd> --help` 为准。
-> 标定数字来自原 RPH 标定跑，**不是本项目产出**；本项目首轮标定尚未完成，见
-> `docs/CALIBRATION.md`。`configs/smoke.yaml` 的 smoke 只验证链路，不是科学数据。
-
----
-
-## 1 它做什么
+AvgFlowConfSearch is a standalone extraction of the conformer-search workflow
+designed in [ReactionProfileHunter (RPH)](https://github.com/PengYangchao0808/ReactionProfileHunter)
+at V5 stage 1, level L4. It couples the NVIDIA **AvgFlow 64M** generative model
+(GPU, JAX) with a CPU refinement stack — **GFN2-xTB** optimisation,
+symmetry-aware basin de-duplication, a **6 kcal** electronic window, and
+**HF-3c + GFN2-xTB mRRHO** free energies — to produce one free-energy-ranked
+conformer ensemble per molecule.
 
 ```text
-SMILES + 电荷/多重度
+SMILES + charge/multiplicity
       │
-      ├─ Stage A（GPU）  AvgFlow 64M 自适应生成 → 立体门 + 镜像救援 → accepted.xyz
+      ├─ Stage A (GPU)  AvgFlow 64M adaptive generation
+      │                  → per-frame stereo gate + global-mirror rescue
+      │                  → accepted.xyz
       │
-      └─ Stage B（CPU）  GFN2 opt → post-opt 立体复检 → 0.5 Å 对称性去重
-                         → 6 kcal 电子窗 → top100(+guard) HF-3c + mRRHO
-                         → conformers.xyz（G 升序）+ best_conformer.xyz
+      └─ Stage B (CPU)  GFN2-xTB opt → post-opt stereo re-check
+                        → symmetry-aware 0.5 Å de-duplication
+                        → 6 kcal electronic window
+                        → top100 (+hit guard) HF-3c + mRRHO
+                        → conformers.xyz (G-sorted) + best_conformer.xyz
 ```
 
-- **输入**：一个或多个分子（YAML/JSON 列表，或单个 `--smiles`），要求立体化学显式；
-- **输出**：`conformers.xyz` / `conformers.energies` / `best_conformer.xyz`，以及可
-  复算的 `generation_manifest.json`、`search_manifest.json`；
-- **失败**：稳定失败码 + 已完成阶段的中间文件，不产出"看起来完成"的低质量系综；
-- **重算**：生成、精修、热化学可以分层重算；热化学重算复用 GFN2 几何。
+> **Status — research software, v0.1.0.** The workflow is implemented and
+> tested (offline suite: 205 passed, 3 skipped) and has been smoke-tested on a
+> real GPU/xTB/ORCA stack. **Scientific calibration has not been redone in this
+> project**: measured numbers quoted in `docs/` are calibration evidence from
+> the upstream RPH project, not results of this distribution. There is no
+> warranty; APIs and on-disk formats may still change.
 
-科学细节（为什么必须 GFN2、立体盲区、6 kcal、top100 取舍）见
-[`docs/WORKFLOW.md`](docs/WORKFLOW.md)；标定证据与复测方法见
-[`docs/CALIBRATION.md`](docs/CALIBRATION.md)；本项目本机的真实端到端验证记录
-（GPU + xTB + ORCA，2026-12-09）见 [`docs/SMOKE.md`](docs/SMOKE.md)。
+**Contents:** [What it does](#1-what-it-does) ·
+[Install](#3-install) · [Configure](#4-configure) · [CLI](#5-cli) ·
+[Outputs](#6-output-layout) · [Resume](#7-resume-and-recompute) ·
+[Smoke](#8-real-smoke-on-the-reference-machine) · [Testing](#9-testing) ·
+[FAQ](#10-faq) · [License](#11-license-and-provenance) ·
+[Docs map](#12-documentation-map)
 
 ---
 
-## 2 架构
+## 1 What it does
+
+Given a molecule whose stereochemistry is fully specified (including E/Z), the
+workflow returns a conformer ensemble whose frames all carry an absolute free
+energy
 
 ```text
-avgconf/
-  errors.py          # ConfSearchError / PreflightError / GenerationError / SearchError
-  manifest.py        # 原子写、sha256、jsonl
-  xyz.py             # 多帧 XYZ 读写、能量表
-  config.py          # configs/default.yaml 的类型化加载（深合并 + 不变量校验）
-  molecule.py        # MoleculeSpec / load_molecules
-  preflight.py       # 静态预检（无 jax）：路径、元素、原子数、立体
-  generate.py        # GPU job 编排：launcher 子进程、锁、哈希校验、复用
-  stereo.py          # 立体门：目标集合、逐帧判决、镜像救援、post-opt 复检
-  ensemble.py        # 去重 / 能量窗 / 排序 / 多帧写出（纯函数）
-  thermo.py          # HF-3c + mRRHO 聚合、top100 + hit guard、G 系综
-  qc/
-    xtb.py           # GFN2 opt / --bhess --enso 子进程封装
-    orca.py          # HF-3c 单点封装
-  search.py          # CPU job 编排：stereo → opt → post-opt → dedup → 6 kcal → thermo
-  pipeline.py        # 批量编排（--class / --recompute / --limit）
-  report.py          # status / report
-  doctor.py          # 环境自检（avgconf doctor）
-  cli.py             # argparse 入口
-scripts/
-  avgflow_generate.py  # 唯一 import jax/flax 的脚本，跑在 AvgFlow 自己的 venv 里
-configs/default.yaml   # 全部路径、方法、数值参数
-tests/                 # 离线测试（mock 后端）+ 显式标记的 gpu/qc 测试
-examples/molecules.yaml
-docs/
-  CONTRACTS.md         # 冻结的接口契约（文件、manifest、CLI）
-  WORKFLOW.md          # 科学流程与设计取舍
-  CALIBRATION.md       # 标定证据与复测方法
+G = E_HF3c + G_RRHO      (298.15 K, gas phase)
 ```
 
-设计上只有两条硬边界：
+and are sorted by `G`. Every frame in the final ensemble comes from the same
+method stack, so the ranking and Boltzmann weights are directly comparable.
+Partial or degraded results are never written as if they were complete.
 
-1. `scripts/avgflow_generate.py` 是唯一导入 JAX/Flax 的文件，主环境永不导入；
-2. `generate.py` / `search.py` 是唯一编排后端的模块，stage 逻辑不直接 `subprocess`。
+| Stage | Runtime | What happens |
+|---|---|---|
+| **A — generate** | GPU + CUDA | Static preflight (paths, SMILES, atom count, element whitelist, explicit stereo). AvgFlow 64M generates rounds until `target_accepted` (default 256) frames pass the stereo gate with global-mirror rescue, or the raw cap (16384) is hit. Mirrored frames are written with mirrored coordinates. Outputs `raw.xyz`, `accepted.xyz`, `stereo.jsonl`, `generation_manifest.json`. |
+| **B — search** | CPU only | Consumes `accepted.xyz`, optimises every frame with GFN2-xTB (`normal`), unconditionally re-checks stereochemistry, de-duplicates basins by symmetry-aware heavy-atom RMSD (< 0.5 Å), keeps the 6 kcal electronic window, then runs HF-3c single points and GFN2-xTB mRRHO on the top100 pool (escalated to `all` when the geometry hit count is too low). Writes `conformers.xyz`, `conformers.energies`, `best_conformer.xyz`, `thermo.json`, manifests. |
+
+The design deliberately replaces **conformer search**, not energy evaluation:
+AvgFlow provides geometries only; all energies and rankings come from xTB and
+ORCA. See [docs/WORKFLOW.md](docs/WORKFLOW.md) for the scientific rationale and
+[docs/CALIBRATION.md](docs/CALIBRATION.md) for the measured evidence behind
+each choice.
+
+**Scope:** single-fragment organic molecules with `natoms < 100`, elements from
+the AvgFlow whitelist, explicit stereochemistry, gas phase, no N stereocentres.
+
+### Non-goals
+
+No CREST or other generator fallback; no DFT; no implicit solvent; no
+protonation/tautomer enumeration; no reaction paths, TS or IRC; no
+multi-fragment complexes or defined N stereocentres; no downstream feature
+extraction, training or reporting beyond `conformers.xyz` / `best_conformer.xyz`.
+
+### Repository layout
+
+```text
+avgconf/                     # main (CPU) package; never imports jax
+  config.py                  # typed config, deep merge, invariant validation
+  molecule.py                # MoleculeSpec, YAML/JSON input loading
+  preflight.py               # static GPU preflight (paths, SMILES, atoms, elements, stereo)
+  generate.py                # Stage A orchestration: subprocess, lock, validation, reuse
+  stereo.py                  # stereo gate, mirror rescue, post-opt re-check
+  ensemble.py                # symmetry-aware dedup, 6 kcal window, ensemble writing
+  thermo.py                  # HF-3c + mRRHO pool/aggregation, Boltzmann populations
+  qc/xtb.py                  # xTB subprocess boundary (GFN2 opt, SPH+mRRHO)
+  qc/orca.py                 # ORCA subprocess boundary (HF-3c single point)
+  search.py                  # Stage B orchestration
+  pipeline.py                # batch orchestration, --class, roll-up, run manifest
+  report.py                  # status/report rendering
+  doctor.py                  # environment checks
+  cli.py                     # argparse entry point
+scripts/avgflow_generate.py  # the only jax/flax importer; runs in the AvgFlow venv
+MANIFEST.in                  # sdist contents (docs, examples, launcher, licence files)
+configs/
+  default.yaml               # public defaults (engine paths empty on purpose)
+  local.example.yaml         # machine template -> copy to local.yaml (gitignored)
+  smoke.yaml                 # tiny non-scientific gates for smoke runs
+docs/                        # WORKFLOW, CONTRACTS, CALIBRATION, GPU, SMOKE
+examples/molecules.yaml      # three example inputs
+tests/                       # offline suite + marked gpu/qc tests
+```
 
 ---
 
-## 3 安装
+## 2 Why this shape (read before optimising anything)
 
-要求：Linux、Python ≥ 3.10、RDKit；GPU 阶段需要 CUDA 显卡；精修阶段需要 xTB 与
-ORCA 可执行文件。
+A few decisions are measured, not stylistic. Removing any of them will change
+the science:
+
+- **Full GFN2 optimisation is mandatory.** On 200 AvgFlow conformers, GFN2
+  single points correlate with GFN2 optimised energies at Spearman **0.566**;
+  a `SP ≤ min+3 kcal` preselect recovers only **42%** of the true low-energy
+  frames. GFN-FF ranking gives **0.680** with a **1.11 kcal** mean deviation,
+  and MMFF pre-optimisation moves **40%** of frames to a different basin.
+  A `loose` optimisation shifts energies by **0.88 kcal** on average.
+- **Stereochemistry is gated per frame, twice.** AvgFlow is blind to absolute
+  configuration and E/Z; roughly half of its frames are global mirror images,
+  some are locally inverted. A raw gate with mirror rescue runs on the GPU and
+  an unconditional post-opt re-check runs on the CPU. The final ensemble must be
+  100% target stereo.
+- **Basins are merged after optimisation.** Symmetry-aware heavy-atom
+  `GetBestRMS` < 0.5 Å, energy-ascending greedy. Without the symmetry handling,
+  phenyl flips and methyl swaps look like new basins.
+- **The final ensemble is free-energy-only.** Frames without a complete
+  `G = E_HF3c + G_RRHO` are dropped rather than mixed with electronic energies.
+  This is why the ensemble is usually ~100 frames, not thousands.
+- **No fallback.** No CREST, no DFT, no alternative engine. Missing GPU,
+  missing ORCA, low stereo yield or too few basins are hard failures with
+  stable codes — the workflow fails visibly instead of returning a weak
+  ensemble.
+
+---
+
+## 3 Install
+
+Requirements: Linux, Python ≥ 3.10 (3.11 tested), RDKit. The CPU path and the
+offline test suite need no GPU.
 
 ```bash
-cd ~/AvgFlowConfSearch
-python -m pip install -r requirements.txt
-python -m pip install -e .          # 安装 avgconf 命令与包
+git clone <this-repo> AvgFlowConfSearch
+cd AvgFlowConfSearch
+python -m pip install -e ".[dev]"
 ```
 
-`requirements.txt` 只包含主（CPU）环境依赖：`numpy`、`rdkit`、`pyyaml`、`pytest`。
+`.[dev]` adds `pytest`. Runtime dependencies are `numpy`, `rdkit`, `pyyaml`;
+see `requirements.txt` and `pyproject.toml`.
 
-**AvgFlow 跑在独立的 venv 里**：它的 venv 需要 jax/jaxlib/flax 和官方仓库，主环境
-不安装这些。三样东西必须由使用者提供：
+### GPU generation requires a checkout / editable install
 
-| 资产 | 说明 |
-|---|---|
-| AvgFlow 官方仓库 checkout | 提供 `nn/`、`utils/` 等模块 |
-| AvgFlow venv 的 python | 例如 `.../envs/avgflow/bin/python` |
-| 64M checkpoint + generation config | checkpoint 约 906 MiB，受 NVIDIA Open Model License；**不进仓库** |
+The GPU launcher is `scripts/avgflow_generate.py`, executed by the **AvgFlow
+venv** — never imported by the main environment. It is not part of the `avgconf`
+wheel, so a wheel-only install cannot generate conformers: `avgconf doctor`
+fails on the `launcher` check and generation stops before touching the GPU.
+Install from a source checkout (or `-e .`) when you need Stage A.
 
-引擎路径默认指向本机安装（`/opt/xtb-6.7.1/bin/xtb`、`/opt/orca-6.1.1/orca`），
-请按实际安装位置改配置。
+### External software (not bundled)
 
----
-
-## 4 配置
-
-所有路径、方法、数值参数都在 `configs/default.yaml`，代码里不写死。用户配置以
-**深合并**方式覆盖默认值，因此本地覆盖文件只需要写改动项（示例文件名
-`configs/local.yaml`，没有随仓库提供）：
-
-```yaml
-# configs/local.yaml —— 只覆盖本机路径
-avgflow:
-  repo: /data/avgflow
-  python: /data/envs/avgflow/bin/python
-  checkpoint: /data/avgflow/checkpoints/avgflow_64m.pkl
-  generation_config: /data/avgflow/config/generation_config/avgflow_64m_gen.yaml
-xtb:
-  binary: /data/xtb/bin/xtb
-orca:
-  binary: /data/orca/orca
-  ld_library_path: /data/orca
-```
-
-路径值支持 `~` 与环境变量展开。加载时会校验物理级不变量，例如：
-
-- `retention_rule=free_energy_only` 必须同时启用热化学；
-- `target_accepted` 不得超过 `max_raw_conformers`；
-- `low_yield_ceiling` 不得小于 `min_accepted`；
-- 热化学 `scope` 只能是 `top100` 或 `all`。
-
-主要配置段：
-
-| 段 | 关键键 | 含义 |
+| Component | Used for | Licence / terms |
 |---|---|---|
-| `avgflow` | `repo/python/checkpoint/generation_config/device/batch_size/...` | 生成后端与采样参数；`max_atoms_exclusive: 100` 严格 `<` |
-| `xtb` / `orca` | `binary`、`env`、`ld_library_path` | 精修引擎路径 |
-| `resources` | `total_cores`、`mem_gb`、`max_workers` | 并发与内存；默认串行批量 |
-| `generation` | `target_accepted: 256`、`max_raw_conformers: 16384`、`round_raw_size: 2048`、`stereo.*` | 自适应停轮目标、raw 上限、立体门策略 |
-| `search` | `retention_rule`、`energy_window_kcal`、`deduplicate`、`solvent`、`stereo`、`relaxation`、`retention`、`thermochemistry` | 精修与选窗；默认自由能口径 |
-| `search.thermochemistry` | `scope`、`hit_count_guard`、`electronic`、`mrrho` | HF-3c + mRRHO；`top100` 默认、`min_hit: 5` 升级 |
+| [AvgFlow 64M](https://github.com/NVIDIA/avgflow) | GPU generation (weights from NGC) | NVIDIA Open Model License |
+| [xTB](https://github.com/grimme-lab/xtb) 6.x | GFN2 opt, SPH+mRRHO | LGPL-3.0 |
+| [ORCA](https://www.faccts.de/orca/) 6.x | HF-3c single points | Free for academic use after registration; commercial licence required |
+| RDKit | SMILES/XYZ, stereo, RMSD | BSD-3-Clause |
 
-GPU 生成在**输出根目录**持有文件锁 `<RUN_DIR>/.avgflow_gpu.lock`：同一个 `--out`
-同时只允许一个生成进程（拿不到锁会以 `gpu_busy` 失败，不会并发写）。
+Weights, binaries and datasets are **not** included. The AvgFlow checkpoint is
+about 0.89 GiB; do not commit it (`.gitignore` excludes `*.pkl`). Follow
+[docs/GPU.md](docs/GPU.md) for the reference GPU stack, driver/JAX versions and
+a new-machine checklist, and `THIRD_PARTY.md` for the full licence table.
 
 ---
 
-## 5 CLI 速查
+## 4 Configure
 
-全局参数：`--config FILE`（默认 `configs/default.yaml`，深合并）、`-v/--verbose`、
-`--version`。所有子命令都会先加载并校验配置；输入错误返回 2。
+`configs/default.yaml` is the public template: **engine paths are deliberately
+empty**, so a fresh checkout starts unconfigured. Machine paths belong in
+`configs/local.yaml` (gitignored):
 
-### 5.1 `run`：一键批量（生成 + 精修）
+```bash
+cp configs/local.example.yaml configs/local.yaml
+$EDITOR configs/local.yaml        # absolute paths to AvgFlow, xTB, ORCA
+avgconf --config configs/local.yaml doctor
+```
+
+`--config` may be **repeated**; files are deep-merged left to right, later
+files win. This is the intended way to combine machine paths with experiment
+overrides:
+
+```bash
+# machine paths + the non-scientific smoke gates
+avgconf --config configs/local.yaml --config configs/smoke.yaml run \
+  --smiles 'C[C@H](O)CC' --molecule-id butanol --out runs/smoke
+```
+
+`--config` is accepted before or after the subcommand. Path values support `~`
+and environment-variable expansion. Loading validates physics-level invariants,
+for example: `retention_rule=free_energy_only` requires the thermochemistry
+layer; `target_accepted ≤ max_raw_conformers`; `low_yield_ceiling ≥
+min_accepted`.
+
+| Section | Key knobs |
+|---|---|
+| `avgflow` | repo / python / checkpoint / generation_config; `device`, `batch_size` (64 → 32 → 16 fallback), `n_steps`, `max_atoms_exclusive: 100`, `timeout_seconds` |
+| `xtb`, `orca` | engine binaries, `LD_LIBRARY_PATH`, extra env |
+| `resources` | `total_cores`, `mem_gb`, `max_workers` (batch is serial by design) |
+| `generation` | `target_accepted: 256`, `max_raw_conformers: 16384`, `round_raw_size: 2048`, stereo flags |
+| `search` | `retention_rule` (`free_energy_only` or `electronic_energy_only`), `energy_window_kcal: 6.0`, `deduplicate`, `stereo`, `relaxation`, `retention`, `thermochemistry` |
+
+Defaults target the production caliber (256 accepted frames, ≥ 20 retained
+basins, 6 kcal window, top100 thermo). `configs/smoke.yaml` exists only to make
+a real end-to-end run take about a minute — it is **not** a scientific
+configuration.
+
+---
+
+## 5 CLI
+
+Global flags: `--config FILE` (repeatable; default `configs/default.yaml`),
+`-v/--verbose`, `--version`. Exit codes: `0` all molecules complete (or
+`skipped`), `1` any molecule failed/waiting or a required `doctor` check failed,
+`2` configuration/input error, `130` interrupted.
+
+### `avgconf doctor`
+
+```text
+avgconf doctor [--config FILE] [--json]
+```
+
+Checks configuration loading, the AvgFlow checkout/venv/checkpoint/generation
+config, the launcher path, `nvidia-smi` (model, driver, memory), the AvgFlow
+venv's JAX backend and devices, xTB, ORCA (required only when
+`retention_rule=free_energy_only`) and RDKit. Exit 0 only when no required check fails.
+
+### `avgconf run`
 
 ```text
 avgconf run (--input FILE | --smiles SMILES)
@@ -163,12 +245,11 @@ avgconf run (--input FILE | --smiles SMILES)
             [--recompute {none,generate,search,thermo,all}] [--limit N] [--json]
 ```
 
-- `--input`（YAML/JSON 列表）与 `--smiles`（单分子）互斥且必填；`--out` 必填；
-- `--class all`（默认）：先生成全部，再精修全部；`gpu` 只生成；`cpu` 只精修，
-  生成未完成的分子记为 `waiting`；
-- `--limit N` 只处理前 N 个分子（用于 smoke / 预算控制）。
+`--class all` (default) generates all molecules first, then refines them.
+`--class gpu` only generates; `--class cpu` only refines and records molecules
+whose generation is not complete as `waiting`.
 
-### 5.2 `generate`：只做 GPU 生成
+### `avgconf generate`
 
 ```text
 avgconf generate (--input FILE | --smiles SMILES)
@@ -177,12 +258,10 @@ avgconf generate (--input FILE | --smiles SMILES)
                  [--recompute {none,generate,all}] [--limit N] [--json]
 ```
 
-写 `<RUN_DIR>/<molecule_id>/00_generate/`（`raw.xyz` / `accepted.xyz` /
-`stereo.jsonl` / `generation_manifest.json`），并写分子级 `molecule.json` 与
-`run_manifest.json`。`--dry-run` 只做输入/配置检查，写 `status="skipped"` 的占位
-manifest，不生成假资产。
+Writes `<RUN_DIR>/<molecule_id>/00_generate/` plus `molecule.json`,
+`molecule_summary.json` and `run_manifest.json`.
 
-### 5.3 `search`：只做 CPU 精修
+### `avgconf search`
 
 ```text
 avgconf search --out DIR [--accepted XYZ] [--generate-manifest FILE]
@@ -192,243 +271,256 @@ avgconf search --out DIR [--accepted XYZ] [--generate-manifest FILE]
                [--dry-run] [--json]
 ```
 
-- 目录模式（默认）：`--out` 是 `run|generate` 产出的 run 目录，自动发现
-  `<out>/<id>/00_generate/generation_manifest.json`，精修其中所有生成完成的分子；
-  `--input` 可显式给分子列表，`--molecule-id` 过滤单个分子；
-- 单系综模式：`--accepted PATH` 指定一个 `accepted.xyz`，只精修它；分子元数据来自
-  同目录的 `generation_manifest.json`，或用 `--input`/`--smiles` 提供；
-- `--recompute thermo` 只重跑 HF-3c/mRRHO 层（复用 GFN2 几何）。
+Directory mode (default) discovers complete generations under `--out`. With
+`--accepted PATH` it refines a single `accepted.xyz`; metadata comes from the
+sibling `generation_manifest.json`, or from `--input`/`--smiles`.
 
-### 5.4 `status` / `report` / `doctor`
+### `avgconf status` / `avgconf report`
 
 ```text
-avgconf status --out RUN_DIR [--molecule-id ID] [--json]
-avgconf report --out RUN_DIR [--format {text,md,csv}] [--molecule-id ID] [--json]
-avgconf doctor [--config FILE] [--json]
+avgconf status  --out RUN_DIR [--molecule-id ID] [--json]
+avgconf report  --out RUN_DIR [--format {text,md,csv}] [--molecule-id ID] [--json]
 ```
 
-- `status` 读 run 目录的 manifest，打印每个分子的状态与关键计数（`--json` 供脚本
-  消费）；`report` 渲染为 text/md/csv，便于贴到 issue 或表格里；
-- 两者都是只读命令：渲染成功即返回 0，不会因为某个分子失败而返回 1；
-- `doctor` 检查：配置能否加载、AvgFlow repo/python/checkpoint/generation config、
-  `nvidia-smi` 与 jax backend 短探针、xTB/ORCA 可执行文件、RDKit 版本。只要没有
-  必需项 `fail` 就返回 0；`warn` 可容忍（例如 jax 探针在 CPU 环境下是 warn，ORCA
-  缺失也只是一条 warning，不阻塞 GPU 生成）。
+Read-only: they return 0 when rendering succeeds, even if molecules failed.
 
-### 5.5 退出码
-
-| 退出码 | 含义 |
-|---:|---|
-| `0` | 分子状态全是 `complete` / `skipped`（dry-run） |
-| `1` | 有分子 `failed` / `partial` / `waiting`；或 `doctor` 有必需项不通过 |
-| `2` | 配置/输入错误（无法开始） |
-| `130` | 用户中断（Ctrl-C） |
-
-`status` / `report` 是只读命令，渲染成功即返回 0，不因某个分子失败而返回 1。
-`run_manifest.json` 里 `n_complete` / `n_failed` / `n_waiting` 分开计数；`skipped`
-（dry-run）既不算 `complete` 也不算 `failed`。
-
-### 5.6 例子
+### Examples
 
 ```bash
-# 环境自检
-avgconf doctor
+# 0) environment readiness (fails until configs/local.yaml is filled in)
+avgconf --config configs/local.yaml doctor
 
-# 输入格式演示：--dry-run 不跑后端
-# （乙醇只有 1 个重原子盆地，真实精修会按设计在 insufficient_candidates 失败）
-avgconf generate --smiles 'CCO' --molecule-id ethanol --out runs/ethanol --dry-run
+# 1) format-only demo: no backend is touched by --dry-run
+avgconf --config configs/local.yaml run \
+  --input examples/molecules.yaml --out runs/demo --dry-run
 
-# 真实生成 + 精修：用柔性分子（1-己醇，粗估约 46 个重原子盆地）
-avgconf generate --smiles 'CCCCCCO' --molecule-id hexanol --out runs/hexanol
-avgconf search --out runs/hexanol
+# 2) real single-molecule run: use a flexible molecule
+avgconf --config configs/local.yaml generate \
+  --smiles 'CCCCCCO' --molecule-id hexanol --out runs/hexanol
+avgconf --config configs/local.yaml search --out runs/hexanol
 
-# 批量输入格式演示（dry-run；真实批量请把分子换成柔性分子）
-avgconf run --input examples/molecules.yaml --out runs/demo --dry-run
+# 3) batch
+avgconf --config configs/local.yaml run \
+  --input molecules.yaml --out runs/batch
 
-# 查看与导出
-avgconf status --out runs/hexanol
-avgconf report --out runs/hexanol --format md
+# 4) split the stages across machines
+avgconf --config configs/local.yaml run --input molecules.yaml \
+  --out /shared/run --class gpu
+avgconf --config configs/local.yaml run --input molecules.yaml \
+  --out /shared/run --class cpu
 
-# 只重算热化学（复用 GFN2 几何）
-avgconf search --out runs/hexanol --recompute thermo
+# 5) inspect
+avgconf --config configs/local.yaml status --out runs/hexanol
+avgconf --config configs/local.yaml report --out runs/hexanol --format md
+
+# 6) real end-to-end smoke, ~1 minute, NOT scientific
+avgconf --config configs/local.yaml --config configs/smoke.yaml run \
+  --smiles 'C[C@H](O)CC' --molecule-id butanol --out /tmp/avgconf_smoke
 ```
 
-> 精修要求 6 kcal 窗内至少有 `min_retained`(20) 个唯一盆地。乙醇这类只有 1 个重原子
-> 盆地的分子会在 `insufficient_candidates` 失败，这是设计行为，不是 bug；真实数据请
-> 用更柔性的分子，不建议为了跑通而调低 `min_retained`。
+`--dry-run` writes `status="skipped"` artifacts only; it validates inputs and
+configuration and never fakes a completed job.
 
 ---
 
-## 6 输出目录
+## 6 Output layout
 
 ```text
 <RUN_DIR>/
-├── run_manifest.json            # 批次汇总：配置 sha256、引擎版本、每分子状态
-├── .avgflow_gpu.lock            # 生成阶段的输出根目录锁（运行结束后可保留）
+├── run_manifest.json            # batch summary: config hash, engines, per-molecule status
+├── .avgflow_gpu.lock            # one generation process per run root
 └── <molecule_id>/
-    ├── molecule.json            # 输入化学快照（molecule_id/smiles/charge/...）
-    ├── molecule_summary.json    # 该分子两阶段结果的汇总
+    ├── molecule.json            # input snapshot (id/smiles/charge/multiplicity/...)
+    ├── molecule_summary.json    # per-molecule two-stage summary
     ├── 00_generate/
-    │   ├── round_0000/{raw.xyz, manifest.json}   # 逐轮检查点（可复用）
+    │   ├── round_0000/{raw.xyz, manifest.json}
     │   ├── round_0001/...
-    │   ├── raw.xyz              # 全部原始帧（审计；无能量）
-    │   ├── accepted.xyz         # 下游唯一输入：目标立体 + 镜像坐标已落盘
-    │   ├── stereo.jsonl         # 逐帧判决
+    │   ├── raw.xyz              # every generated frame (audit; no energies)
+    │   ├── accepted.xyz         # stereo-gated frames; mirror-rescued coords committed
+    │   ├── stereo.jsonl         # per-frame verdicts
     │   ├── generation_manifest.json
-    │   ├── decision.json        # 自适应停轮摘要
+    │   ├── decision.json        # adaptive stopping summary
     │   └── avgflow.log
     └── 01_search/
-        ├── accepted.xyz         # 从 00_generate 复制（便于单目录审计）
-        ├── stereo.jsonl         # raw + post_opt 判决
-        ├── opt/conf_XXXX/       # 每帧独立目录：in.xyz / xtbopt.xyz / xtb.out
+        ├── accepted.xyz         # copy of the generation input
+        ├── stereo.jsonl         # raw + post-opt verdicts
+        ├── opt/conf_XXXX/       # per-frame GFN2 directory (in.xyz, xtbopt.xyz, ...)
         ├── energies.jsonl
         ├── basins.json
-        ├── candidates.xyz / candidates.energies   # 6 kcal 候选（内部）
-        ├── thermo/conf_XXXX/    # hf3c 输出、xtb_enso.json
+        ├── candidates.xyz / candidates.energies   # 6 kcal candidates (internal)
+        ├── thermo/conf_XXXX/    # HF-3c and mRRHO outputs
         ├── thermo.json
-        ├── conformers.xyz       # 最终系综：只含成功 G 帧，按 G 升序
+        ├── conformers.xyz       # final ensemble: only successful G frames, sorted
         ├── conformers.energies  # "idx  rel_G_kcal"
-        ├── best_conformer.xyz   # G-min
+        ├── best_conformer.xyz   # G-min frame
         ├── search_manifest.json
         └── refine.log
 ```
 
-`conformers.xyz` 的注释行首 token 是 `G_total`（hartree）；`conformers.energies`
-第二列是相对 kcal/mol。三处一致性硬约束：`conformers.xyz` 帧数 =
-`n_conformers` = `conformers.energies` 行数；`accepted.xyz` 帧数与上游 manifest 一致；
-最终每帧都通过目标立体。
+Consistency invariants (violations are treated as a corrupted asset, never
+silently truncated):
+
+1. `conformers.xyz` frame count == `n_conformers` == `conformers.energies` rows;
+2. `accepted.xyz` frame count == upstream manifest `n_accepted`, sha256
+   reproducible;
+3. every final frame passes the target stereo gate, and `best_conformer.xyz` is
+   the G-min of the written ensemble.
+
+`generation_manifest.json` is the completion marker for Stage A: hashes,
+seeds, per-round manifests and stereo statistics, plus GPU provenance on CUDA
+runs — `gpu` (per-device `name` / `driver_version` / `memory_total`) and
+`jax_devices`; the same block is inherited by `search_manifest.json` as
+`generator.gpu`.
+`search_manifest.json` is the completion marker for Stage B and carries the
+stable `failure_type` on error.
 
 ---
 
-## 7 断点与重算
+## 7 Resume and recompute
 
-### 7.1 阶段复用（`--recompute none`，默认）
+Completed stages are reused only when their manifests and hashes match — reuse
+never touches the GPU.
 
-- **生成**：`generation_manifest.json` 的 `complete=true`，且 raw/accepted 的 sha256、
-  帧数、符号表、smiles、checkpoint sha256、generation config sha256 全部匹配时，
-  直接复用，**不碰 GPU**。
-- **精修**：上游未变且该分子精修已完成时跳过；生成的哈希变化会让旧精修结果失效。
-- 复用不是"看起来像"：哈希不匹配会重新生成或直接失败，不会静默读取旧系综。
-
-### 7.2 分层重算
-
-| 参数 | 行为 |
+| Command | Behaviour |
 |---|---|
-| `--recompute none` | 复用所有已完成阶段（默认） |
-| `--recompute generate` | 强制重新生成，下游精修随之失效 |
-| `--recompute search` | 复用生成，从 `accepted.xyz` 起重跑精修全流程 |
-| `--recompute thermo` | 复用 GFN2 几何与候选池，只重跑 HF-3c/mRRHO 与 G 系综 |
-| `--recompute all` | 生成 + 精修全部重跑 |
+| `--recompute none` (default) | Reuse complete manifests, per-frame `opt/` and `thermo/` artifacts; only missing work is done |
+| `--recompute generate` | Force a new seed bank; downstream search is invalidated because `accepted.xyz` changes |
+| `--recompute search` | Reuse generation, rerun refinement from `accepted.xyz` |
+| `--recompute thermo` | Reuse GFN2 geometries and the candidate pool; rerun only HF-3c/mRRHO and the G ensemble |
+| `--recompute all` | Regenerate and refine everything |
 
-`search --recompute thermo` 是换 ORCA/xTB 热化学参数时最常用的入口：GFN2 几何是最贵
-的中间产物，不必重跑。
-
-### 7.3 中断恢复
-
-- 生成本身按轮写 `round_XXXX/`；同一输入重跑会先复用校验通过的轮次；
-- 精修逐帧写 `opt/conf_XXXX/` 与 `thermo/conf_XXXX/`，失败时已完成阶段文件保留，
-  目录本身就是诊断材料；`--recompute none` 重跑同一分子时会复用已完成的逐帧产物，
-  只补缺失部分；
-- 所有 manifest/XYZ/能量表原子写（`.tmp` + `os.replace`），崩溃不会留下半截完成标记。
+`search --recompute thermo` is the cheap path when changing thermochemistry
+settings: GFN2 geometries are the most expensive intermediate product.
+Partial failures keep their completed stage files for diagnosis; manifests are
+written atomically (`.tmp` + `os.replace`), so an interrupted run never leaves a
+half-written completion marker.
 
 ---
 
-## 8 测试
+## 8 Real smoke on the reference machine
+
+`docs/SMOKE.md` records a full GPU + xTB + ORCA run on 2026-12-09 (GTX 1070 Ti,
+xTB 6.7.1, ORCA 6.1.1) under `configs/smoke.yaml`:
+
+- 2-butanol `C[C@H](O)CC`: 64 generated frames → 64 stereo-accepted → 64/64
+  GFN2 optimisations → post-opt pass rate 1.0 → 3 unique basins → 3 free-energy
+  frames; `best_conformer.xyz` ≈ **−230.55891 Eh** (two runs differ by
+  ~7×10⁻⁶ Eh), about a minute end-to-end.
+- `AVGCONF_RUN_QC=1 pytest -q -m qc` runs the real xTB/ORCA unit smoke tests.
+
+These gates are far below production (`8` accepted frames and `3` retained
+basins instead of `256`/`20`). The run proves the three backends and the file
+contracts work; it is **not** calibration and must not be used as data.
+
+---
+
+## 9 Testing
 
 ```bash
-pytest -q                 # 离线套件：全 mock，不需要 GPU/ORCA/xTB
-pytest -q -m gpu          # 真实 GPU 生成（需要卡 + checkpoint）
-pytest -q -m qc           # 真实 xTB/ORCA（需要二进制）
-pytest -q -m slow         # 端到端/长测试
+pytest -q                          # offline suite: 205 passed, 3 skipped
+pytest -q -m gpu                   # real GPU generation tests (needs GPU + checkpoint)
+AVGCONF_RUN_QC=1 pytest -q -m qc   # real xTB/ORCA unit smoke tests
+pytest -q -m slow                  # long/end-to-end tests
 ```
 
-- 默认测试必须全绿且不依赖 GPU/ORCA/xTB；真实后端测试用 marker 显式跳过；
-- 移植测试与 RPH 版本保持同一断言（只改 import），用于证明行为一致；
-- `pytest -q` 是提交前的最低门槛；
-- 真实 GPU/xTB/ORCA 链路已用 `configs/smoke.yaml` 跑通（2-丁醇，非科学配置），
-  只证明后端可用，不产出可用数据；正式标定用 `configs/default.yaml`。
+| Marker | Meaning |
+|---|---|
+| `gpu` | needs CUDA + the AvgFlow checkpoint |
+| `qc` | needs real xTB/ORCA binaries; also requires `AVGCONF_RUN_QC=1` |
+| `slow` | long-running or end-to-end |
+
+The default suite must stay green without a GPU, ORCA or xTB — every backend is
+mocked. CI runs only the offline suite. Ported tests keep the upstream RPH
+assertions so behaviour parity is testable; see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+**Using a coding agent?** Start with [AGENTS.md](AGENTS.md) — it is the
+operational guide (golden rules, environment, config layout, verification
+commands, repo map, pitfalls). Humans should read
+[CONTRIBUTING.md](CONTRIBUTING.md) first.
 
 ---
 
-## 9 FAQ
+## 10 FAQ
 
-**Q：为什么不能只算 GFN2 单点，省掉几何优化？**
-A：标定中 SP 与 opt 的秩相关只有 0.566，`SP ≤ min+3` 只能召回 42% 的真低能构象；
-GFNFF/MMFF 预优化会改变 40–44% 构象的盆地归属。详见 `docs/WORKFLOW.md` §3.1。
+**Why not rank by GFN2 single points?** Measured on 200 conformers: Spearman
+0.566 against optimised energies, and a `SP ≤ min+3 kcal` preselect recovers
+only 42% of the true low-energy frames. GFN-FF (0.680, 1.11 kcal) and `loose`
+(0.88 kcal) also fail the accuracy bar. See
+[docs/WORKFLOW.md §3.1](docs/WORKFLOW.md).
 
-**Q：为什么没有 CREST 回退或 DFT？**
-A：这是有意的取舍：生成引擎是硬依赖，缺失即失败；方法栈固定为 GFN2 + HF-3c + mRRHO，
-不做 DFT、不做溶剂化。需要更高精度时应换项目，而不是在本项目里悄悄降级。
+**Why is there no CREST fallback?** The generation engine is a hard dependency.
+If the GPU, checkpoint or stereo yield is bad, the molecule fails with a stable
+code; silently substituting another engine would mix method stacks and produce
+data you cannot compare.
 
-**Q：预检为什么拒绝我的分子？**
-A：常见原因：SMILES 未指定手性/E-Z、含已定义 N 立体中心、多片段、元素不在 AvgFlow
-35 元素白名单、`AddHs` 后原子数 ≥100。每条都会给出稳定的失败码。
+**Why does the final ensemble have only ~100 frames?** The ensemble contains
+only frames with a complete `G`; the default pool is the 100 lowest GFN2
+electronic frames, escalated to `all` (≤1000) when the geometry hit guard
+fires. Mixing electronic and free energies in one sorted ensemble would make
+the ranking meaningless.
 
-**Q：为什么最终系综只有约 100 帧？**
-A：最终文件只保留成功算出自由能的帧（默认 top100；命中数 guard 升级时最多 1000），
-每帧都有同一方法栈的 G。`candidates.xyz` 里的 6 kcal 电子候选更多，但它们是内部
-记录，不是最终系综。
+**Why do small molecules fail with `insufficient_candidates`?** Refinement
+requires at least `min_retained` (20) unique basins inside the 6 kcal window.
+Ethanol has one heavy-atom basin, so it fails by design — an ensemble of one
+conformer has no statistical meaning. Use a flexible molecule for real runs;
+do not lower `min_retained` just to make it pass.
 
-**Q：为什么乙醇这类小分子精修会失败？**
-A：精修要求 6 kcal 窗内至少有 `min_retained`(20) 个唯一盆地；乙醇只有 1 个重原子
-盆地，会在 `insufficient_candidates` 失败。这是设计行为：帧数不够的系综没有统计
-意义。请换更柔性的分子（如 1-己醇，粗估约 46 个盆地），不要为了跑通而调低
-`min_retained`；2-丁醇只有约 3 个盆地，只适合 `configs/smoke.yaml`。
+**Can I run without a GPU?** Generation needs one. `avgconf search` is pure CPU
+and can refine an existing `accepted.xyz`, or `--class cpu` on a run directory
+produced elsewhere.
 
-**Q：没有 GPU 能跑吗？**
-A：生成阶段默认必须有 CUDA GPU（配置里 `avgflow.device: cpu` 只用于极小样本 sanity，
-约 26 s/构象，不能作生产）。已有 `accepted.xyz` 时可以用 `search`（或
-`run --class cpu`）在纯 CPU 机器上精修。
+**What does `waiting` mean?** `--class cpu` was asked to refine a molecule whose
+generation has not completed. It is neither success nor failure; finish
+generation and rerun. `run_manifest.json` counts `n_waiting` separately.
 
-**Q：`waiting` 是什么？**
-A：`--class cpu` 时，某个分子的生成还没有完成；它既不算成功也不算失败，补齐生成后
-重跑即可。批次汇总里 `n_waiting` 单独计数。
+**What does `--dry-run` do?** Validates inputs/configuration and writes
+`status="skipped"` placeholders. The artifacts are not scientific data.
 
-**Q：产率低或失败怎么办？**
-A：先看 `generation_manifest.json` 的 `n_accepted/n_frames` 与 `stereo.jsonl` 的失败
-原因。镜像救援已自动生效；局部反转、低产率是模型对多手性中心物种的固有限制，可以
-降低手性中心数、换更简单的目标，或接受 `low_stereo_yield` 失败——不要用少量帧硬做
-系综。
+**Why must the GPU stage run from a checkout?** The launcher is a repository
+script executed by the AvgFlow venv. A wheel-only install lacks it, so
+`doctor` reports the `launcher` check as failed and generation stops early.
 
-**Q：`--dry-run` 的产物能用于分析吗？**
-A：不能。dry-run 只写 `status="skipped"` 的占位文件，用于检查输入与配置。
+**Is it reproducible?** Seeds are derived deterministically from
+`molecule_id + smiles + checkpoint sha256 + n_steps`, but GPU floating point is
+not bit-identical (same-batch frames differ by ~2×10⁻⁶ Å between runs). Validate
+with energy tolerances, not file hashes.
 
-**Q：同一输入重跑结果一样吗？**
-A：种子由 `molecule_id + smiles + checkpoint_sha256 + n_steps` 确定性派生，同一
-checkpoint/config 下可复现；但 GPU 浮点不是逐位一致（同 batch 前几帧约 2e-6 Å 差异），
-验收用能量容差而不是文件哈希。
-
-**Q：换 checkpoint 或采样参数后旧结果还能用吗？**
-A：不能。manifest 记录 checkpoint 与 generation config 的 sha256，不匹配即拒绝复用；
-需要 `--recompute generate`。
+**Are the numbers in the docs from this project?** No. Calibration evidence in
+`docs/CALIBRATION.md` and `docs/WORKFLOW.md` comes from the upstream RPH project.
+The smoke run above is the only measured evidence produced by this
+distribution, and it uses a non-scientific configuration.
 
 ---
 
-## 10 来源与"没有移植什么"
+## 11 License and provenance
 
-本项目从 RPH `V5-L4`（AvgFlow 64M 版本）抽取，代码与测试的来源如下：
+MIT, Copyright © 2026 KE XIENING — see [LICENSE](LICENSE). The code is derived
+from the MIT-licensed
+[ReactionProfileHunter](https://github.com/PengYangchao0808/ReactionProfileHunter)
+(Copyright © 2026 Peng Yangchao, whose notice is retained); see
+[NOTICE](NOTICE) for the file-level provenance of the extraction and
+[THIRD_PARTY.md](THIRD_PARTY.md) for external software and assets. No weights, binaries or datasets are redistributed:
+AvgFlow weights are under the NVIDIA Open Model License, xTB is LGPL-3.0,
+ORCA requires academic registration and a commercial licence for commercial
+use, and RDKit is BSD-3-Clause.
 
-| RPH 源文件 | 行数 | 本项目对应 |
-|---|---:|---|
-| `rph_core/utils/avgflow_interface.py` | 657 | `avgconf/preflight.py`、`avgconf/generate.py` |
-| `scripts/v5/avgflow_generate.py` | 636 | `scripts/avgflow_generate.py` |
-| `rph_core/v5/planning/conformer/generate.py` | 95 | `avgconf/generate.py`（编排） |
-| `rph_core/utils/stereo_filter.py` | 788 | `avgconf/stereo.py` |
-| `rph_core/utils/conformer_ensemble.py` | 555 | `avgconf/ensemble.py` |
-| `rph_core/utils/thermo_ensemble.py` | 609 | `avgconf/thermo.py` |
-| `rph_core/utils/xtb_runner.py`、`rph_core/steps/conformer_search/xtb_thermo.py` | — | `avgconf/qc/xtb.py` |
-| `rph_core/utils/orca_interface.py` | — | `avgconf/qc/orca.py` |
-| `rph_core/v5/planning/conformer/refine.py` | 1251 | `avgconf/search.py` |
-| `rph_core/utils/qc_jobs.py`（`run_xtb_ensemble` 等批处理部分） | — | `avgconf/search.py`（编排，参考行为） |
-| `rph_core/v5/planning/executor.py`（分派/证据部分） | — | 新写的 `avgconf/pipeline.py`、`avgconf/report.py`、`avgconf/cli.py`（只参考行为，未逐行移植） |
-| `tests/test_v5_stereo_filter.py`、`test_v5_conformer_ensemble.py`、`test_v5_thermo_ensemble.py`、`test_v5_avgflow_adapter.py` | 191/227/337/506 | `tests/test_stereo_filter.py`、`test_ensemble.py`、`test_thermo.py`、`test_generate.py` |
+This is research software provided **as is**, without warranty of any kind.
+It is not a validated production tool: scientific calibration of this
+distribution has not been completed, and results should be independently
+checked before being used for decisions or publication.
 
-**明确没有移植**（不属于本项目的职责）：
+---
 
-- 规划层与账本：obligations / job_key / ledger / supersede / dry-run 假资产逻辑；
-- `qc_asset.v1` 资产契约与特征层（F2）的消费逻辑；
-- `single_point` 独立 job 与 `rph_c` CLI；本项目以 `avgconf` 子命令替代；
-- 任何 `rph_core.*` 导入（离线套件用 `grep` 保证零残留）。
+## 12 Documentation map
 
-许可与资产：AvgFlow 权重受 NVIDIA Open Model License 约束，checkpoint 与生成配置
-**不在本仓库**；仓库只包含代码、配置模板、文档与示例输入。
+| Document | Contents |
+|---|---|
+| [docs/WORKFLOW.md](docs/WORKFLOW.md) | Scientific design: two-stage pipeline, stage responsibilities, why GFN2, stereo gate, dedup, 6 kcal, top100 + hit guard, failure matrix, cost model, limits |
+| [docs/CONTRACTS.md](docs/CONTRACTS.md) | Frozen interfaces: function signatures, file formats, manifest fields, CLI synopsis |
+| [docs/CALIBRATION.md](docs/CALIBRATION.md) | Measured evidence from the upstream RPH calibration runs, plus how to re-measure on this machine |
+| [docs/SMOKE.md](docs/SMOKE.md) | Real end-to-end validation record (GPU + xTB + ORCA) for this distribution |
+| [docs/GPU.md](docs/GPU.md) | GPU stack, driver/JAX compatibility, new-machine checklist, multi-GPU/dual-node layout |
+| [examples/molecules.yaml](examples/molecules.yaml) | Three example inputs with stereo/charge conventions and `reaction_center_bonds` notes |
+| [AGENTS.md](AGENTS.md) | Operational guide for AI coding agents: golden rules, environment, verification commands, repository map, pitfalls |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Development environment, tests, code principles, PR checklist |
+| [CHANGELOG.md](CHANGELOG.md) | Release history |

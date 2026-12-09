@@ -25,6 +25,8 @@ import argparse
 import gc
 import json
 import os
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -70,6 +72,44 @@ EXIT_OOM = 11
 EXIT_ATOM_LIMIT = 12
 EXIT_CHECKPOINT = 13
 EXIT_LOW_YIELD = 14
+
+
+def _gpu_info() -> dict:
+    """Best-effort GPU provenance; never blocks a generation run."""
+
+    info: dict = {}
+    nvidia_smi = shutil.which("nvidia-smi")
+    if nvidia_smi is None:
+        return info
+    try:
+        completed = subprocess.run(
+            [
+                nvidia_smi,
+                "--query-gpu=name,driver_version,memory.total",
+                "--format=csv,noheader",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return info
+    if completed.returncode != 0:
+        return info
+    gpus = []
+    for line in (completed.stdout or "").splitlines():
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) >= 3:
+            gpus.append(
+                {
+                    "name": parts[0],
+                    "driver_version": parts[1],
+                    "memory_total": parts[2],
+                }
+            )
+    if gpus:
+        info["devices"] = gpus
+    return info
 
 
 def _write_xyz(
@@ -618,6 +658,8 @@ def main(argv: list[str] | None = None) -> int:
         ),
         "device": str(args.device),
         "jax_version": str(jax.__version__),
+        "jax_devices": [str(item) for item in jax.devices()],
+        "gpu": _gpu_info(),
         "job_seed": int(args.seed),
         "np_seed": int(args.np_seed),
         "rounds": round_metas,

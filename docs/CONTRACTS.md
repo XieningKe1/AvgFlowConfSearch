@@ -356,7 +356,9 @@ def run_batch(
 - `run_manifest.json`：schema_version、created/finished、config_sha256、engine versions、
   每个 molecule 的 status 与关键计数。
 - CLI 子命令：`run`、`generate`、`search`、`status`、`report`、`doctor`。
-  全局：`--config FILE`、`-v/--verbose`、`--version`。
+  全局：`--config FILE`（可重复，按顺序深合并，后者覆盖前者）、
+  `-v/--verbose`、`--version`。默认 `configs/default.yaml` 的引擎路径为空，
+  本机路径放 `configs/local.yaml`（gitignore）；`configs/local.example.yaml` 是模板。
   - `run (--input FILE | --smiles S [--molecule-id ID] [--charge N]
     [--multiplicity N]) --out RUN [--class all|gpu|cpu] [--dry-run]
     [--recompute none|generate|search|thermo|all] [--limit N] [--json]`
@@ -402,6 +404,10 @@ def run_batch(
               "n_mirrored_rescued": 200, "n_rejected": 3706, "pass_rate": 0.095},
   "n_steps": 100, "solver": "euler", "t_schedule": "uniform",
   "batch_size": 64, "device": "gpu", "jax_version": "0.5.0",
+  "jax_devices": ["cuda:0"],
+  "gpu": {"devices": [{"name": "NVIDIA GeForce GTX 1070 Ti",
+                        "driver_version": "580.178.04",
+                        "memory_total": "8192 MiB"}]},
   "job_seed": 123456789, "np_seed": 123451737,
   "rounds": [{"round": 0, "seed": 1, "np_seed": 1, "n_raw": 2048, "batch": 64,
               "wall_s": 630.1, "raw_sha256": "sha256:...", "complete": true}],

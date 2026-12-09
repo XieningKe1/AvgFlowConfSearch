@@ -272,3 +272,42 @@ def test_doctor_reports_checks(
         cli, "run_checks", lambda config: [Check("xtb", "fail", "missing", required=True)]
     )
     assert cli.main(["doctor"]) == 1
+
+
+def test_repeated_config_flags_are_forwarded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    first = tmp_path / "first.yaml"
+    first.write_text("project: first\n", encoding="utf-8")
+    second = tmp_path / "second.yaml"
+    second.write_text("project: second\n", encoding="utf-8")
+    captured: dict = {}
+
+    class FakeRun:
+        status = "complete"
+
+        def as_manifest_entry(self):
+            return {"molecule_id": "a", "status": "complete"}
+
+    def fake_run_batch(molecules, config, out_root, **kwargs):
+        captured["project"] = config.project
+        captured["config_path"] = kwargs.get("config_path")
+        return [FakeRun()]
+
+    monkeypatch.setattr(cli, "run_batch", fake_run_batch)
+    code = cli.main(
+        [
+            "--config",
+            str(first),
+            "--config",
+            str(second),
+            "run",
+            "--input",
+            str(_input_file(tmp_path)),
+            "--out",
+            str(tmp_path / "run"),
+        ]
+    )
+    assert code == 0
+    assert captured["project"] == "second"  # later file wins
+    assert captured["config_path"] == [str(first), str(second)]

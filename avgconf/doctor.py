@@ -67,6 +67,10 @@ def _probe(command: Sequence[str], *, timeout: float = 60.0, env: Mapping[str, s
     return completed.returncode == 0, "\n".join(lines)[:2000]
 
 
+def _configured(path: object) -> bool:
+    return path is not None and str(path).strip() != ""
+
+
 def _check_avgflow_assets(config: Config) -> list[Check]:
     avgflow = config.avgflow
     checks: list[Check] = []
@@ -79,12 +83,18 @@ def _check_avgflow_assets(config: Config) -> list[Check]:
             required=False,
         )
     )
-    directory_ok = bool(avgflow.repo and Path(avgflow.repo).is_dir())
+    directory_ok = _configured(avgflow.repo) and Path(str(avgflow.repo)).is_dir()
     checks.append(
         Check(
             "avgflow.repo",
             "ok" if directory_ok else ("fail" if enabled else "warn"),
-            str(avgflow.repo) if directory_ok else f"not a directory: {avgflow.repo}",
+            str(avgflow.repo)
+            if directory_ok
+            else (
+                f"not a directory: {avgflow.repo}"
+                if _configured(avgflow.repo)
+                else "not configured (set avgflow.repo)"
+            ),
             required=enabled,
         )
     )
@@ -92,12 +102,16 @@ def _check_avgflow_assets(config: Config) -> list[Check]:
     checks.append(
         Check("avgflow.python", "ok" if ok else ("fail" if enabled else "warn"), detail, required=enabled)
     )
-    if avgflow.checkpoint is None or not Path(avgflow.checkpoint).is_file():
+    if not _configured(avgflow.checkpoint) or not Path(
+        str(avgflow.checkpoint)
+    ).is_file():
         checks.append(
             Check(
                 "avgflow.checkpoint",
                 "fail" if enabled else "warn",
-                f"missing: {avgflow.checkpoint}",
+                f"missing: {avgflow.checkpoint}"
+                if _configured(avgflow.checkpoint)
+                else "not configured (set avgflow.checkpoint)",
                 required=enabled,
             )
         )
@@ -111,12 +125,16 @@ def _check_avgflow_assets(config: Config) -> list[Check]:
                 required=enabled,
             )
         )
-    if avgflow.generation_config is None or not Path(avgflow.generation_config).is_file():
+    if not _configured(avgflow.generation_config) or not Path(
+        str(avgflow.generation_config)
+    ).is_file():
         checks.append(
             Check(
                 "avgflow.generation_config",
                 "fail" if enabled else "warn",
-                f"missing: {avgflow.generation_config}",
+                f"missing: {avgflow.generation_config}"
+                if _configured(avgflow.generation_config)
+                else "not configured (set avgflow.generation_config)",
                 required=enabled,
             )
         )
@@ -132,43 +150,55 @@ def _check_avgflow_assets(config: Config) -> list[Check]:
     return checks
 
 
-def _check_gpu() -> list[Check]:
+def _check_gpu(*, required: bool = True) -> list[Check]:
     checks: list[Check] = []
     nvidia_smi = shutil.which("nvidia-smi")
     if nvidia_smi is None:
         checks.append(
-            Check("gpu.nvidia-smi", "fail", "nvidia-smi not on PATH", required=True)
-        )
-    else:
-        ok, detail = _probe(
-            [nvidia_smi, "--query-gpu=name,memory.total", "--format=csv,noheader"],
-            timeout=30.0,
-        )
-        checks.append(
             Check(
                 "gpu.nvidia-smi",
-                "ok" if ok else "fail",
-                detail.splitlines()[0] if detail else "no GPU reported",
-                required=True,
+                "fail" if required else "warn",
+                "nvidia-smi not on PATH",
+                required=required,
             )
         )
+        return checks
+    ok, detail = _probe(
+        [
+            nvidia_smi,
+            "--query-gpu=name,driver_version,memory.total",
+            "--format=csv,noheader",
+        ],
+        timeout=30.0,
+    )
+    lines = [line.strip() for line in detail.splitlines() if line.strip()]
+    summary = "; ".join(lines[:4]) if lines else "no GPU reported"
+    checks.append(
+        Check(
+            "gpu.nvidia-smi",
+            "ok" if ok and lines else ("fail" if required else "warn"),
+            summary,
+            required=required,
+        )
+    )
     return checks
 
 
-def _check_jax(config: Config) -> list[Check]:
+def _check_jax(config: Config, *, required: bool = True) -> list[Check]:
     python = config.avgflow.python
     if python is None or not Path(python).is_file():
         return [
             Check(
                 "gpu.jax",
-                "fail",
+                "fail" if required else "warn",
                 "avgflow.python is not available; cannot probe the JAX backend",
-                required=True,
+                required=required,
             )
         ]
     probe = (
         "import jax; print(jax.__version__); "
-        "print('backend=' + jax.default_backend())"
+        "print('backend=' + jax.default_backend()); "
+        "print('devices=' + ','.join(str(d) for d in jax.devices()))"
     )
     ok, detail = _probe([str(python), "-c", probe], timeout=300.0)
     compact = " ".join(detail.splitlines())
@@ -179,7 +209,7 @@ def _check_jax(config: Config) -> list[Check]:
             "gpu.jax",
             status,
             compact if ok else f"probe failed: {compact}",
-            required=True,
+            required=required,
         )
     ]
 
@@ -213,8 +243,25 @@ def _check_xtb(config: Config) -> list[Check]:
 
 def _check_orca(config: Config) -> list[Check]:
     checks: list[Check] = []
+    thermo = config.search.thermochemistry
+    required = (
+        config.search.retention_rule == "free_energy_only" and bool(thermo.enabled)
+    )
     ok, detail = _executable(config.orca.binary)
-    checks.append(Check("orca", "ok" if ok else "warn", detail, required=False))
+    checks.append(
+        Check(
+            "orca",
+            "ok" if ok else ("fail" if required else "warn"),
+            detail
+            if ok
+            else (
+                f"{detail} (required for retention_rule=free_energy_only)"
+                if required
+                else f"{detail} (optional for electronic_energy_only)"
+            ),
+            required=required,
+        )
+    )
     ld_path = config.orca.ld_library_path
     if ld_path is not None:
         exists = Path(ld_path).is_dir()
@@ -229,6 +276,22 @@ def _check_orca(config: Config) -> list[Check]:
     return checks
 
 
+def _check_launcher(*, required: bool = True) -> list[Check]:
+    """The GPU launcher is executed from the checkout by the AvgFlow venv."""
+
+    from avgconf.generate import LAUNCHER_PATH
+
+    exists = Path(LAUNCHER_PATH).is_file()
+    return [
+        Check(
+            "launcher",
+            "ok" if exists else ("fail" if required else "warn"),
+            str(LAUNCHER_PATH) if exists else f"missing: {LAUNCHER_PATH}",
+            required=required,
+        )
+    ]
+
+
 def _check_rdkit() -> list[Check]:
     try:
         import rdkit  # noqa: F401
@@ -241,10 +304,12 @@ def _check_rdkit() -> list[Check]:
 def run_checks(config: Config) -> list[Check]:
     """Run every environment check.  Never raises for a failed probe."""
 
+    generation = bool(config.avgflow.enabled)
     checks: list[Check] = [Check("config", "ok", f"loaded ({config.project})")]
     checks.extend(_check_avgflow_assets(config))
-    checks.extend(_check_gpu())
-    checks.extend(_check_jax(config))
+    checks.extend(_check_launcher(required=generation))
+    checks.extend(_check_gpu(required=generation))
+    checks.extend(_check_jax(config, required=generation))
     checks.extend(_check_xtb(config))
     checks.extend(_check_orca(config))
     checks.extend(_check_rdkit())
