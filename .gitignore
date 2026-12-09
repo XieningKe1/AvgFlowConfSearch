@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.venv/
+venv/
+
+# Run products: conformer ensembles, QC logs, checkpoints, weights
+runs/
+output/
+*.xyz
+*.energies
+*.log
+!docs/**/*.log
+
+# Machine-local configuration (absolute engine paths, credentials)
+configs/local.yaml
+
+# AvgFlow weights and official checkout are never committed
+*.pkl
+avgflow_64m*.pkl

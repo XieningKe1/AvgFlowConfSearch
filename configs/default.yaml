@@ -1,0 +1,127 @@
+# AvgFlow conformer-search workflow -- default configuration
+#
+# Every path below is machine-local (this workstation, 2026-12).  Override any
+# subset with `avgconf ... --config configs/local.yaml`; user files are
+# deep-merged over these defaults, so a local override only needs the keys it
+# changes.  Environment variables and `~` are expanded in path values.
+#
+# Physics-level invariants are validated on load, not at run time:
+#   * retention_rule=free_energy_only requires the thermochemistry layer;
+#   * target_accepted must not exceed max_raw_conformers;
+#   * low_yield_ceiling must be >= min_accepted.
+
+project: avgflow-conformer-search
+
+# ---------------------------------------------------------------------------
+# AvgFlow 64M generation (GPU).  The main environment never imports jax: the
+# launcher script runs inside `avgflow.python` and reports through exit codes.
+# ---------------------------------------------------------------------------
+avgflow:
+  enabled: true
+  repo: /home/xieningke/RPH/.ds_scratch/avgflow          # official checkout
+  python: /home/xieningke/RPH/.ds_scratch/envs/avgflow/bin/python
+  checkpoint: /home/xieningke/RPH/.ds_scratch/avgflow/checkpoints/avgflow_64m.pkl
+  generation_config: /home/xieningke/RPH/.ds_scratch/avgflow/config/generation_config/avgflow_64m_gen.yaml
+  device: gpu                     # gpu | cpu (cpu only for tiny sanity runs)
+  batch_size: 64
+  batch_fallbacks: [32, 16]
+  n_steps: 100
+  solver: euler
+  t_schedule: uniform
+  max_atoms_exclusive: 100        # strict: natoms must stay below this
+  timeout_seconds: 10800          # whole adaptive generation, incl. 16384 cap
+  gpu_lock: true                  # one generation process per output root
+
+# ---------------------------------------------------------------------------
+# Refinement engines
+# ---------------------------------------------------------------------------
+xtb:
+  binary: /opt/xtb-6.7.1/bin/xtb
+  env: {}
+
+orca:
+  binary: /opt/orca-6.1.1/orca
+  ld_library_path: /opt/orca-6.1.1
+  env: {}
+
+resources:
+  total_cores: 20
+  mem_gb: 60
+  max_workers: 1                  # batch is serial by design (one run per out)
+  orca_maxcore_safety: 0.65
+
+# ---------------------------------------------------------------------------
+# Stage: GPU seed-bank generation
+# ---------------------------------------------------------------------------
+generation:
+  # Generate rounds until `target_accepted` frames pass the stereo gate (with
+  # global-mirror rescue) or the raw cap is reached; a cap shortfall is a hard
+  # `low_stereo_yield` failure, never a silently degraded ensemble.
+  target_accepted: 256
+  max_raw_conformers: 16384
+  round_raw_size: 2048
+  stereo:
+    require_explicit: true          # unspecified chiral centre / E-Z -> fail
+    rescue_global_mirror: true      # mirror the coordinates, not just a flag
+    exclude_nitrogen_centres: true  # defined N stereo -> preflight failure
+
+# ---------------------------------------------------------------------------
+# Stage: CPU refinement
+# ---------------------------------------------------------------------------
+search:
+  # free_energy_only   : HF-3c SP + xTB mRRHO -> conformers.xyz holds G
+  # electronic_energy_only : GFN2 electronic ranking, no thermo layer (cheap)
+  retention_rule: free_energy_only
+  energy_window_kcal: 6.0
+  deduplicate: true
+  solvent: ""                       # gas phase; ALPB name would enable solvation
+
+  stereo:
+    post_opt_check: true            # unconditional post-GFN2 stereo re-check
+    min_accepted: 256               # < 256 -> failed (yield_tier=failed)
+    low_yield_ceiling: 512          # 256-511 -> low_yield, >= 512 -> normal
+
+  relaxation:
+    opt_level: normal               # GFN2 normal; loose is not an acceptable cut
+    retry_cycles: 500               # one retry for non-converged frames
+    per_conformer_timeout_seconds: 600
+    max_failure_fraction: 0.05
+    workers: null                   # null -> resources.total_cores
+
+  retention:
+    energy_window_kcal: 6.0         # electronic window for candidate basins
+    rmsd_threshold_A: 0.5           # symmetry-aware heavy-atom basin criterion
+    max_retained: 1000
+    min_retained: 20                # fewer surviving basins -> failed
+
+  thermochemistry:
+    enabled: true
+    scope: top100                   # top100 | all
+    max_pool: 1000                  # cap when scope=all (or escalated)
+    hit_count_guard:
+      enabled: true
+      min_hit: 5                    # fewer geometry hits -> escalate to all
+      escalate_to: all
+    temperature_k: 298.15
+    electronic:
+      engine: orca
+      method: HF-3c
+      parallel_jobs: 20
+      cores_per_job: 1
+      maxcore_mb: null              # null -> resources.mem_gb * safety / pool
+      timeout_seconds: 900
+      extra_route: ""
+    mrrho:
+      engine: xtb
+      gfn_level: 2
+      bhess_level: normal
+      sthr: 50.0
+      imagthr: -100.0
+      parallel_jobs: 20
+      cores_per_job: 1
+      failure_policy: defer         # strict | defer
+      timeout_seconds: 900
+      max_scc_iterations: null
+      omp_max_active_levels: 1
+      omp_stacksize: null
+      ledger_tolerance_hartree: 1.0e-7

@@ -1,0 +1,77 @@
+# examples/molecules.yaml
+#
+# 三个示例分子，覆盖 0 / 1 / 2 个手性中心，用于输入格式演示、dry-run 与文档对照。
+#
+# 用法（格式演示，不跑后端）：
+#   avgconf run --input examples/molecules.yaml --out runs/demo --dry-run
+#   avgconf status --out runs/demo
+#   avgconf report --out runs/demo --format md
+#
+# 注意：真实精修要求 6 kcal 窗内至少有 min_retained(20) 个唯一盆地。本文件里的
+# 乙醇只有 1 个重原子盆地，会在 insufficient_candidates 失败（设计行为）；其余两个
+# 示例也不保证过线。需要真实数据时请换柔性分子（例如 1-己醇 'CCCCCCO'，粗估约 46
+# 个盆地）；2-丁醇只有约 3 个盆地，只适合 configs/smoke.yaml。不要为了跑通而调低
+# min_retained。
+#
+# 输入约定（与 docs/CONTRACTS.md 一致）：
+#   * molecule_id 唯一且稳定：它决定输出目录 <out>/<molecule_id>/ 与生成种子；
+#     改名等价于换一个新 job，旧目录不会被复用。
+#   * smiles 必须是 isomeric SMILES；未指定的手性中心或 E/Z 会在预检阶段失败。
+#   * charge / multiplicity 会传给 xTB 与 ORCA（multiplicity=1 即单重态）；
+#     未写时默认 0 / 1。
+#   * XYZ 原子序固定为 Chem.AddHs(Chem.MolFromSmiles(smiles))：重原子按 SMILES
+#     解析序，氢原子追加在尾部；全流程不做原子置换，也不猜置换。
+#   * 其余自定义键会作为 metadata 原样保留，不参与计算。
+#
+# 关于 reaction_center_bonds（可选）：
+#   * 它只用于热化学层 top100 池的 hit-count guard：当池内满足目标几何规则的帧
+#     数 n_hit < 5 时，自动把热化学 scope 升级为 all。没有它时 n_hit 记为 null，
+#     guard 不触发。
+#   * 取值是**原子映射号（atom-map number）**，不是 0 起始的原子下标；因此对应
+#     的 smiles 必须是带映射号的写法，例如 "[CH3:1][C@H:2](...)"。
+#   * 每一对 [map_a, map_b] 描述"反应中正在形成的键"；判定规则是该原子对的
+#     几何距离落在 1.75–3.2 Å（两对及以上时还检查 90–180° 角）。
+#   * 对已经完全成键的稳定分子，键长通常小于 1.75 Å，n_hit 会是 0 并触发升级；
+#     如果不需要命中统计，请省略此键。下面第三个分子给了注释掉的写法。
+
+molecules:
+  # ---------------------------------------------------------------------------
+  # 1) 乙醇：9 原子（3 重原子 + 6 H），0 个立体中心。
+  #    输入格式 / dry-run 示例：生成阶段可以跑，但真实精修只有 1 个重原子盆地
+  #    （< min_retained=20），会在 insufficient_candidates 失败——这是设计行为。
+  #    预检会给一条 no_stereo_targets warning：没有目标立体可过滤，
+  #    属正常现象（不是错误，也不影响生成阶段）。
+  # ---------------------------------------------------------------------------
+  - molecule_id: ethanol
+    smiles: 'CCO'
+    charge: 0
+    multiplicity: 1
+
+  # ---------------------------------------------------------------------------
+  # 2) (S)-布洛芬：33 原子（15 重原子 + 18 H），1 个手性中心（S）。
+  #    RDKit 对 [C@H] 给出 S 构型，[C@@H] 给出 R；写错会生成对映体的系综，
+  #    预检不会替你纠正，只会按你写的目标立体过滤。
+  # ---------------------------------------------------------------------------
+  - molecule_id: ibuprofen_S
+    smiles: 'CC(C)Cc1ccc(cc1)[C@H](C)C(=O)O'
+    charge: 0
+    multiplicity: 1
+
+  # ---------------------------------------------------------------------------
+  # 3) 氯霉素骨架：32 原子（20 重原子 + 12 H），2 个手性中心（1R,2R）。
+  #    药物样分子，用来验证"多个手性中心 + 镜像救援"的路径；硝基写成
+  #    [N+](=O)[O-] 的电荷分离形式，整分子净电荷为 0。
+  #
+  #    可选：若这个构象是反应复合物，可以打开下面的 reaction_center_bonds。
+  #    注意：此处示例用映射号 1/2，仅示意语法；真实使用前必须先写 atom-mapped
+  #    SMILES（例如把 smiles 写成 "[CH3:1][C@H:2](...)..."），并确认这些原子
+  #    对就是反应中正在形成的键。对稳定分子直接打开会让 n_hit=0 并触发
+  #    top100 -> all 的升级（成本变高）。
+  #
+  #    reaction_center_bonds:
+  #      - [1, 2]
+  # ---------------------------------------------------------------------------
+  - molecule_id: chloramphenicol_RR
+    smiles: 'O=C(N[C@H](CO)[C@H](O)c1ccc([N+](=O)[O-])cc1)C(Cl)Cl'
+    charge: 0
+    multiplicity: 1

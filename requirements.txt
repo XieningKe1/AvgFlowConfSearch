@@ -1,0 +1,9 @@
+# Runtime dependencies of the main (CPU) environment.
+# The AvgFlow launcher runs inside a separate venv that also provides
+# jax/jaxlib/flax; this environment deliberately does not import them.
+numpy>=1.24
+rdkit>=2023.09
+pyyaml>=6.0
+
+# Development / tests
+pytest>=8.0

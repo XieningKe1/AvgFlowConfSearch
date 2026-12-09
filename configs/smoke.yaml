@@ -1,0 +1,39 @@
+# Smoke-test overrides -- NOT a scientific configuration.
+#
+# Purpose: exercise the real three backends (AvgFlow GPU, xTB, ORCA) on one
+# small molecule in a couple of minutes.  The gate values below (8 accepted
+# frames, 3 retained basins) are far below the production caliber (256 / 20)
+# and must never be used to produce data.
+#
+#   avgconf generate --smiles 'C[C@H](O)CC' --molecule-id butanol \
+#       --out /tmp/avgconf_smoke --config configs/smoke.yaml
+#   avgconf search --out /tmp/avgconf_smoke --config configs/smoke.yaml
+
+generation:
+  target_accepted: 8
+  max_raw_conformers: 64
+  round_raw_size: 64
+
+search:
+  retention_rule: free_energy_only
+  stereo:
+    min_accepted: 4
+    low_yield_ceiling: 8
+  retention:
+    min_retained: 3
+    max_retained: 1000
+  thermochemistry:
+    enabled: true
+    scope: top100
+    max_pool: 1000
+    hit_count_guard:
+      enabled: false
+    temperature_k: 298.15
+    electronic:
+      method: HF-3c
+      parallel_jobs: 4
+      cores_per_job: 1
+      timeout_seconds: 900
+    mrrho:
+      parallel_jobs: 4
+      timeout_seconds: 900
